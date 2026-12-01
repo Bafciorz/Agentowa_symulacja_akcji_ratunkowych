@@ -8,13 +8,14 @@ Moduł odpowiada za:
 4. Agregację metryk czasowych (średni czas dotarcia, 95-percentyl Triage, funkcja kosztu J dla optymalizatora).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Union, Iterator
+from typing import Dict, Any, List, Optional, Sequence, Union, Iterator
 import numpy as np
 import simpy
 
+from src.core.base import RescueBase
 from src.core.incident import Incident, Priority
 from src.core.rescuer import Rescuer
 from src.core.dispatcher import Dispatcher
@@ -281,7 +282,7 @@ class SimulationResults:
 # ==============================================================================
 
 def run_simulation_evaluation(
-    allocation: Dict[str, Union[BaseStaffing, int, Dict[str, int]]],
+    allocation: Union[Sequence[RescueBase], Dict[str, Union[RescueBase, BaseStaffing, int, Dict[str, int]]]],
     benchmark_incidents: Union[BenchmarkDataset, List[Incident]],
     weather: Optional[WeatherConditions] = None,
     routing_service: Optional[AbstractRoutingService] = None,
@@ -289,9 +290,9 @@ def run_simulation_evaluation(
     standard_speed_factor: float = 1.15
 ) -> SimulationResults:
     """
-    Uruchamia pełną symulację DES dla zadanej dyslokacji ratowników i zbioru wypadków.
+    Uruchamia pełną symulację DES dla zadanej dyslokacji baz/ratowników i zbioru wypadków.
     
-    :param allocation: Słownik bazy -> BaseStaffing lub int/dict (zawodowi, ochotnicy, quady).
+    :param allocation: Lista wybranych obiektów RescueBase (z katalogu kandydatów) LUB słownik bazy -> BaseStaffing/int/dict.
     :param benchmark_incidents: Obiekt BenchmarkDataset lub lista obiektów Incident.
     :param weather: Warunki atmosferyczne (śnieg, wiatr, widoczność).
     :param routing_service: Opcjonalny własny serwis trasowania (domyślnie: GorceTrailRoutingService).
@@ -323,57 +324,175 @@ def run_simulation_evaluation(
         weather_cond = weather or WeatherConditions(snow_cm=5.0, wind_kmh=20.0)
         routing = GorceTrailRoutingService(default_weather=weather_cond)
 
-    # 3. Elastyczne powoływanie ratowników zgodnie ze specyfikacją BaseStaffing
+    # 3. Elastyczne powoływanie ratowników (obsługa listy RescueBase oraz słownika BaseStaffing)
     rescuers: List[Rescuer] = []
     rescuer_counter = 1
-
     normalized_allocation: Dict[str, BaseStaffing] = {}
 
-    for base_node, spec_raw in allocation.items():
-        if base_node not in GORCE_TRAIL_NODES and (hasattr(routing, "graph") and base_node not in routing.graph):
-            continue
+    if isinstance(allocation, Sequence) and not isinstance(allocation, (str, bytes)):
+        for orig_base in allocation:
+            base_obj = replace(orig_base)
+            if base_obj.node_id is None and hasattr(routing, "graph") and routing.graph is not None:
+                base_obj.snap_to_graph(routing.graph)
+            target_base_node = base_obj.node_id if base_obj.node_id is not None else base_obj.base_id
+            if hasattr(routing, "graph") and routing.graph is not None and target_base_node not in routing.graph:
+                continue
 
-        staffing = BaseStaffing.from_any(spec_raw)
-        normalized_allocation[base_node] = staffing
-
-        # A. Ratownicy zawodowi (start natychmiast, tempo standardowe)
-        for _ in range(staffing.professionals):
-            r = Rescuer(
-                env=env,
-                agent_id=f"GOPR_Zawodowy_{base_node[:6]}_{rescuer_counter}",
-                base_node=base_node,
-                routing_service=routing,
-                speed_factor=standard_speed_factor,
-                is_volunteer=False
+            base_obj.reset_runtime_resources(env)
+            normalized_allocation[base_obj.base_id] = BaseStaffing(
+                professionals=base_obj.professionals,
+                volunteers=base_obj.volunteers,
+                quads=base_obj.quads,
             )
-            rescuers.append(r)
-            rescuer_counter += 1
 
-        # B. Ochotnicy (czas mobilizacji 5 min z domu/bazy)
-        for _ in range(staffing.volunteers):
-            r = Rescuer(
-                env=env,
-                agent_id=f"GOPR_Ochotnik_{base_node[:6]}_{rescuer_counter}",
-                base_node=base_node,
-                routing_service=routing,
-                speed_factor=1.05,
-                is_volunteer=True
-            )
-            rescuers.append(r)
-            rescuer_counter += 1
+            for _ in range(base_obj.professionals):
+                rescuers.append(
+                    Rescuer(
+                        env=env,
+                        agent_id=f"GOPR_Zawodowy_{base_obj.base_id[:6]}_{rescuer_counter}",
+                        base_node=target_base_node,
+                        routing_service=routing,
+                        speed_factor=standard_speed_factor,
+                        is_volunteer=False,
+                        base=base_obj,
+                        quad_speed_factor=quad_speed_factor,
+                    )
+                )
+                rescuer_counter += 1
 
-        # C. Quady / skutery śnieżne (wysoka prędkość, brak opóźnienia)
-        for _ in range(staffing.quads):
-            r = Rescuer(
-                env=env,
-                agent_id=f"GOPR_Quad_{base_node[:6]}_{rescuer_counter}",
-                base_node=base_node,
-                routing_service=routing,
-                speed_factor=quad_speed_factor,
-                is_volunteer=False
-            )
-            rescuers.append(r)
-            rescuer_counter += 1
+            for _ in range(base_obj.volunteers):
+                rescuers.append(
+                    Rescuer(
+                        env=env,
+                        agent_id=f"GOPR_Ochotnik_{base_obj.base_id[:6]}_{rescuer_counter}",
+                        base_node=target_base_node,
+                        routing_service=routing,
+                        speed_factor=1.05,
+                        is_volunteer=True,
+                        base=base_obj,
+                        quad_speed_factor=quad_speed_factor,
+                    )
+                )
+                rescuer_counter += 1
+
+            # Jeśli w bazie przydzielono quada bez dodatkowej obsady pieszej -> dedykowany patrol quadowy
+            if base_obj.total_staff == 0 and base_obj.quads > 0:
+                for _ in range(base_obj.quads):
+                    rescuers.append(
+                        Rescuer(
+                            env=env,
+                            agent_id=f"GOPR_Quad_{base_obj.base_id[:6]}_{rescuer_counter}",
+                            base_node=target_base_node,
+                            routing_service=routing,
+                            speed_factor=quad_speed_factor,
+                            is_volunteer=False,
+                            base=base_obj,
+                            quad_speed_factor=quad_speed_factor,
+                        )
+                    )
+                    rescuer_counter += 1
+    else:
+        for base_node, spec_raw in allocation.items():
+            if isinstance(spec_raw, RescueBase):
+                base_copy = replace(spec_raw)
+                if base_copy.node_id is None and hasattr(routing, "graph") and routing.graph is not None:
+                    base_copy.snap_to_graph(routing.graph)
+                resolved_node = base_copy.node_id or base_node
+                base_copy.reset_runtime_resources(env)
+                normalized_allocation[base_node] = BaseStaffing(
+                    professionals=base_copy.professionals,
+                    volunteers=base_copy.volunteers,
+                    quads=base_copy.quads,
+                )
+                for _ in range(base_copy.professionals):
+                    rescuers.append(
+                        Rescuer(
+                            env=env,
+                            agent_id=f"GOPR_Zawodowy_{str(base_node)[:6]}_{rescuer_counter}",
+                            base_node=resolved_node,
+                            routing_service=routing,
+                            speed_factor=standard_speed_factor,
+                            is_volunteer=False,
+                            base=base_copy,
+                            quad_speed_factor=quad_speed_factor,
+                        )
+                    )
+                    rescuer_counter += 1
+                for _ in range(base_copy.volunteers):
+                    rescuers.append(
+                        Rescuer(
+                            env=env,
+                            agent_id=f"GOPR_Ochotnik_{str(base_node)[:6]}_{rescuer_counter}",
+                            base_node=resolved_node,
+                            routing_service=routing,
+                            speed_factor=1.05,
+                            is_volunteer=True,
+                            base=base_copy,
+                            quad_speed_factor=quad_speed_factor,
+                        )
+                    )
+                    rescuer_counter += 1
+                if base_copy.total_staff == 0 and base_copy.quads > 0:
+                    for _ in range(base_copy.quads):
+                        rescuers.append(
+                            Rescuer(
+                                env=env,
+                                agent_id=f"GOPR_Quad_{str(base_node)[:6]}_{rescuer_counter}",
+                                base_node=resolved_node,
+                                routing_service=routing,
+                                speed_factor=quad_speed_factor,
+                                is_volunteer=False,
+                                base=base_copy,
+                                quad_speed_factor=quad_speed_factor,
+                            )
+                        )
+                        rescuer_counter += 1
+                continue
+
+            if base_node not in GORCE_TRAIL_NODES and (hasattr(routing, "graph") and base_node not in routing.graph):
+                continue
+
+            staffing = BaseStaffing.from_any(spec_raw)
+            normalized_allocation[base_node] = staffing
+
+            # A. Ratownicy zawodowi (start natychmiast, tempo standardowe)
+            for _ in range(staffing.professionals):
+                r = Rescuer(
+                    env=env,
+                    agent_id=f"GOPR_Zawodowy_{base_node[:6]}_{rescuer_counter}",
+                    base_node=base_node,
+                    routing_service=routing,
+                    speed_factor=standard_speed_factor,
+                    is_volunteer=False
+                )
+                rescuers.append(r)
+                rescuer_counter += 1
+
+            # B. Ochotnicy (czas mobilizacji 5 min z domu/bazy)
+            for _ in range(staffing.volunteers):
+                r = Rescuer(
+                    env=env,
+                    agent_id=f"GOPR_Ochotnik_{base_node[:6]}_{rescuer_counter}",
+                    base_node=base_node,
+                    routing_service=routing,
+                    speed_factor=1.05,
+                    is_volunteer=True
+                )
+                rescuers.append(r)
+                rescuer_counter += 1
+
+            # C. Quady / skutery śnieżne (wysoka prędkość, brak opóźnienia)
+            for _ in range(staffing.quads):
+                r = Rescuer(
+                    env=env,
+                    agent_id=f"GOPR_Quad_{base_node[:6]}_{rescuer_counter}",
+                    base_node=base_node,
+                    routing_service=routing,
+                    speed_factor=quad_speed_factor,
+                    is_volunteer=False
+                )
+                rescuers.append(r)
+                rescuer_counter += 1
 
     dispatcher = Dispatcher(env=env, rescuers=rescuers, routing_service=routing)
 

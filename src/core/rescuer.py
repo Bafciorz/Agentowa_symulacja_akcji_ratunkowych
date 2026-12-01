@@ -1,11 +1,14 @@
 import enum
-from typing import Union, Any, Generator
+from typing import TYPE_CHECKING, Union, Any, Generator, Optional
 
 import simpy
 from simpy import Timeout
 
 from src.core.incident import Incident
 from src.routing.routing_interface import AbstractRoutingService
+
+if TYPE_CHECKING:
+    from src.core.base import RescueBase
 
 
 class RescuerState(enum.Enum):
@@ -21,18 +24,31 @@ class Rescuer:
         self,
         env: simpy.Environment,
         agent_id: str,
-        base_node: Union[int, str],
-        routing_service: AbstractRoutingService,
+        base_node: Optional[Union[int, str]] = None,
+        routing_service: Optional[AbstractRoutingService] = None,
         speed_factor: float = 1.0,
-        is_volunteer: bool = False
+        is_volunteer: bool = False,
+        base: Optional["RescueBase"] = None,
+        quad_speed_factor: float = 2.6,
     ):
+        if routing_service is None:
+            raise ValueError("Wymagane jest przekazanie routing_service do obiektu Rescuer.")
+        resolved_base_node = base_node if base_node is not None else (
+            base.node_id if (base is not None and base.node_id is not None) else (base.base_id if base is not None else None)
+        )
+        if resolved_base_node is None:
+            raise ValueError("Wymagane jest podanie base_node lub obiektu RescueBase.")
+
         self.env = env
         self.agent_id = agent_id
-        self.base_node = base_node
-        self.current_node = base_node
+        self.base: Optional["RescueBase"] = base
+        self.base_node = resolved_base_node
+        self.current_node = resolved_base_node
         self.routing_service = routing_service
         self.speed_factor = speed_factor
+        self.quad_speed_factor = quad_speed_factor
         self.is_volunteer = is_volunteer
+        self._using_base_quad: bool = False
 
         self.state: RescuerState = RescuerState.IDLE
         self.current_incident: Incident | None = None
@@ -43,10 +59,25 @@ class Rescuer:
 
         self.dispatcher: Any = None
 
-    def _safe_reverse_edge_time(self, u: Any, v: Any, forward_time: float) -> float:
+    @property
+    def is_using_quad(self) -> bool:
+        """Czy ratownik porusza się obecnie quadem (przydzielonym z garażu bazy lub na stałe)."""
+        return self._using_base_quad or (self.speed_factor >= self.quad_speed_factor - 1e-6)
+
+    @property
+    def effective_speed_factor(self) -> float:
+        """Bieżący mnożnik prędkości uwzględniający ewentualne pobranie quada z bazy."""
+        if self._using_base_quad:
+            return max(self.speed_factor, self.quad_speed_factor)
+        return self.speed_factor
+
+    def _safe_reverse_edge_time(self, u: Any, v: Any, forward_time: float, speed: Optional[float] = None) -> float:
         """Zwraca czas przejścia krawędzi powrotnej (v -> u) lub przybliżenie czasem przednim."""
+        eff_speed = self.effective_speed_factor if speed is None else speed
         try:
-            return self.routing_service.get_edge_travel_time(v, u, speed_factor=self.speed_factor)
+            return self.routing_service.get_edge_travel_time(
+                v, u, speed_factor=eff_speed, is_quad=self.is_using_quad
+            )
         except (KeyError, ValueError):
             return forward_time
 
@@ -54,7 +85,8 @@ class Rescuer:
         """
         Szacuje rzeczywisty czas dotarcia (ETA) ratownika do zadanego węzła z uwzględnieniem:
         - ewentualnego położenia pomiędzy węzłami (po wcześniejszym przerwaniu marszu),
-        - czasu mobilizacji ochotnika.
+        - czasu mobilizacji ochotnika,
+        - dostępnego wolnego quada w garażu bazy macierzystej.
         """
         mob_delay = 0.0
         if self.state == RescuerState.MOBILIZING:
@@ -62,20 +94,34 @@ class Rescuer:
         elif self.is_volunteer and self.state == RescuerState.IDLE and self.current_node == self.base_node:
             mob_delay = 5.0
 
+        can_take_garage_quad = (
+            self.state == RescuerState.IDLE
+            and self.current_node == self.base_node
+            and self._mid_edge is None
+            and self.base is not None
+            and self.base.available_quads > 0
+        )
+        est_speed = (
+            max(self.speed_factor, self.quad_speed_factor)
+            if can_take_garage_quad
+            else self.effective_speed_factor
+        )
+        est_quad = can_take_garage_quad or self.is_using_quad
+
         if self._mid_edge is None:
             return mob_delay + self.routing_service.get_travel_time(
-                self.current_node, destination, speed_factor=self.speed_factor
+                self.current_node, destination, speed_factor=est_speed, is_quad=est_quad
             )
 
         u, v, frac = self._mid_edge
-        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
-        t_vu = self._safe_reverse_edge_time(u, v, t_uv)
+        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=est_speed, is_quad=est_quad)
+        t_vu = self._safe_reverse_edge_time(u, v, t_uv, speed=est_speed)
 
         via_v = (1.0 - frac) * t_uv + self.routing_service.get_travel_time(
-            v, destination, speed_factor=self.speed_factor
+            v, destination, speed_factor=est_speed, is_quad=est_quad
         )
         via_u = frac * t_vu + self.routing_service.get_travel_time(
-            u, destination, speed_factor=self.speed_factor
+            u, destination, speed_factor=est_speed, is_quad=est_quad
         )
         return mob_delay + min(via_v, via_u)
 
@@ -101,14 +147,16 @@ class Rescuer:
             return True
 
         u, v, frac = self._mid_edge
-        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
-        t_vu = self._safe_reverse_edge_time(u, v, t_uv)
+        eff_speed = self.effective_speed_factor
+        quad_flag = self.is_using_quad
+        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=eff_speed, is_quad=quad_flag)
+        t_vu = self._safe_reverse_edge_time(u, v, t_uv, speed=eff_speed)
 
         via_v = (1.0 - frac) * t_uv + self.routing_service.get_travel_time(
-            v, destination, speed_factor=self.speed_factor
+            v, destination, speed_factor=eff_speed, is_quad=quad_flag
         )
         via_u = frac * t_vu + self.routing_service.get_travel_time(
-            u, destination, speed_factor=self.speed_factor
+            u, destination, speed_factor=eff_speed, is_quad=quad_flag
         )
 
         if via_v <= via_u:
@@ -160,13 +208,19 @@ class Rescuer:
             if not resolved:
                 return False
 
-        path = self.routing_service.get_path(self.current_node, destination, speed_factor=self.speed_factor)
+        eff_speed = self.effective_speed_factor
+        quad_flag = self.is_using_quad
+        path = self.routing_service.get_path(
+            self.current_node, destination, speed_factor=eff_speed, is_quad=quad_flag
+        )
         if len(path) <= 1:
             return True
         for i in range(len(path) - 1):
             u = path[i]
             v = path[i + 1]
-            t_edge = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
+            t_edge = self.routing_service.get_edge_travel_time(
+                u, v, speed_factor=eff_speed, is_quad=quad_flag
+            )
             t0 = self.env.now
             try:
                 yield self.env.timeout(t_edge)
@@ -213,6 +267,21 @@ class Rescuer:
 
         # 2. EN_ROUTE: Marsz do poszkodowanego
         while True:
+            # Jeśli ratownik rusza z bazy i w garażu stacji stoi wolny quad -> pobiera go na czas wyjazdu
+            if (
+                self.current_incident is not None
+                and self.current_node == self.base_node
+                and self._mid_edge is None
+                and not self.is_using_quad
+                and self.base is not None
+                and self.base.checkout_quad()
+            ):
+                self._using_base_quad = True
+                print(
+                    f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera quada z garażu bazy {self.base.name} "
+                    f"(pozostało: {self.base.available_quads})."
+                )
+
             # Pętla obsługi incydentu (lub kolejnych incydentów z rzędu)
             while self.current_incident is not None:
                 incident = self.current_incident
@@ -245,7 +314,7 @@ class Rescuer:
                 if self.dispatcher and self.dispatcher.notify_rescuer_available(self):
                     continue  # Idzie od razu do nowego wypadku!
             # 4. RETURNING: Brak zadań w kolejce -> powrót do bazy
-            if self.current_node != self.base_node:
+            if self.current_node != self.base_node or self._mid_edge is not None:
                 self.state = RescuerState.RETURNING
                 print(f"[{self.env.now:.1f} min] {self.agent_id}: Wraca do bazy {self.base_node}...")
                 reached_base = yield from self._travel_to(self.base_node)
@@ -253,7 +322,10 @@ class Rescuer:
                     # Jeśli w drodze powrotnej dostał wezwanie -> wraca do pętli wypadku
                     if self.current_incident is not None:
                         continue
-            # 5. IDLE: Ratownik z powrotem w bazie
+            # 5. IDLE: Ratownik z powrotem w bazie (zwrot sprzętu do garażu stacji)
+            if self._using_base_quad and self.base is not None:
+                self.base.return_quad()
+                self._using_base_quad = False
             self.state = RescuerState.IDLE
             print(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
             # Jeśli coś wpadło do kolejki w ostatniej chwili:
