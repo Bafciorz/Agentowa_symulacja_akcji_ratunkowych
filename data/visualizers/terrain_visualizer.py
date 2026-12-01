@@ -16,7 +16,7 @@ import scipy.spatial
 
 
 def get_graph_step_meters(graph: nx.DiGraph) -> float:
-    """Pobiera lub automatycznie wylicza krok siatki (step_meters) z grafu."""
+    """Pobiera lub automatycznie wylicza krok siatki terenu (step_meters) z grafu."""
     if "step_meters" in graph.graph:
         try:
             val = float(graph.graph["step_meters"])
@@ -24,6 +24,16 @@ def get_graph_step_meters(graph: nx.DiGraph) -> float:
                 return val
         except (ValueError, TypeError):
             pass
+
+    terrain_edge_dists = [
+        float(d["distance_2d"])
+        for _, _, d in graph.edges(data=True)
+        if d.get("distance_2d", 0) > 0
+        and d.get("edge_type", "terrain") == "terrain"
+        and not d.get("is_trail", False)
+    ]
+    if terrain_edge_dists:
+        return float(min(terrain_edge_dists))
 
     edge_dists = [
         float(d["distance_2d"])
@@ -42,51 +52,68 @@ def export_3d_interactive_html(
     title: str = "Model Rzeźby Terenu 3D"
 ):
     """
-    Eksportuje siatkę terenu do samodzielnego pliku HTML z grafiką 3D WebGL (Three.js).
-    Umożliwia swobodne obracanie 360°, płynny zoom, pan, włączanie siatki wireframe
-    oraz zaznaczenie szlaków turystycznych jako wyrazistych czerwonych linii dopasowanych do stoku.
+    Eksportuje dwuwarstwowy graf terenu i szlaków do samodzielnego pliku HTML z grafiką 3D WebGL (Three.js).
+    Trianguluje powierzchnię na węzłach siatki terenu, a węzły i krawędzie szlaków renderuje
+    na ich dokładnych oryginalnych współrzędnych w kolorze czerwonym wraz z opcjonalną warstwą łączników.
     """
     nodes = list(graph.nodes(data=True))
     if not nodes:
         raise ValueError("Graf nie zawiera węzłów.")
 
-    node_idx = {node_id: idx for idx, (node_id, _) in enumerate(nodes)}
+    def _is_truthy(val) -> bool:
+        if isinstance(val, str):
+            return val.lower() in ["true", "1"]
+        return bool(val)
 
-    xs = np.array([float(d.get("x_metric", d["x"])) for _, d in nodes])
-    ys = np.array([float(d.get("y_metric", d["y"])) for _, d in nodes])
-    zs = np.array([float(d["z"]) for _, d in nodes])
+    terrain_nodes = [
+        (nid, d) for nid, d in nodes
+        if d.get("node_type", "terrain") != "trail"
+    ]
+    if not terrain_nodes:
+        terrain_nodes = nodes
 
-    lons = np.array([float(d["x"]) for _, d in nodes])
-    lats = np.array([float(d["y"]) for _, d in nodes])
+    trail_nodes = [
+        (nid, d) for nid, d in nodes
+        if _is_truthy(d.get("is_trail", False)) or d.get("node_type") == "trail"
+    ]
 
-    cx = (xs.min() + xs.max()) / 2.0
-    cy = (ys.min() + ys.max()) / 2.0
-    cz_min = zs.min()
-    cz_max = zs.max()
+    all_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in nodes], dtype=np.float64)
+    all_ys = np.array([float(d.get("y_metric", d["y"])) for _, d in nodes], dtype=np.float64)
+    all_zs = np.array([float(d["z"]) for _, d in nodes], dtype=np.float64)
 
-    scale = max(xs.max() - xs.min(), ys.max() - ys.min())
+    cx = (all_xs.min() + all_xs.max()) / 2.0
+    cy = (all_ys.min() + all_ys.max()) / 2.0
+    cz_min = float(all_zs.min())
+    cz_max = float(all_zs.max())
+
+    scale = max(float(all_xs.max() - all_xs.min()), float(all_ys.max() - all_ys.min()))
     if scale == 0:
         scale = 1.0
 
-    norm_x = ((xs - cx) / scale) * 100.0
-    norm_z = -((ys - cy) / scale) * 100.0
-    norm_y = ((zs - cz_min) / scale) * 100.0 * 2.2
+    # Normalizacja współrzędnych wyłącznie dla węzłów siatki terenu (powierzchnia 3D)
+    t_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in terrain_nodes], dtype=np.float64)
+    t_ys = np.array([float(d.get("y_metric", d["y"])) for _, d in terrain_nodes], dtype=np.float64)
+    t_zs = np.array([float(d["z"]) for _, d in terrain_nodes], dtype=np.float64)
+
+    t_norm_x = ((t_xs - cx) / scale) * 100.0
+    t_norm_z = -((t_ys - cy) / scale) * 100.0
+    t_norm_y = ((t_zs - cz_min) / scale) * 100.0 * 2.2
 
     step_meters = get_graph_step_meters(graph)
     max_edge_metric = step_meters * 1.55
 
-    tri = scipy.spatial.Delaunay(np.column_stack([norm_x, norm_z]))
-
-    valid_faces = []
-    for simplex in tri.simplices:
-        p0, p1, p2 = simplex
-        d01 = math.hypot(xs[p1] - xs[p0], ys[p1] - ys[p0])
-        d12 = math.hypot(xs[p2] - xs[p1], ys[p2] - ys[p1])
-        d20 = math.hypot(xs[p0] - xs[p2], ys[p0] - ys[p2])
-        if d01 <= max_edge_metric and d12 <= max_edge_metric and d20 <= max_edge_metric:
-            valid_faces.extend([int(p0), int(p1), int(p2)])
-
-    faces = valid_faces
+    faces = []
+    if len(terrain_nodes) >= 3:
+        tri = scipy.spatial.Delaunay(np.column_stack([t_norm_x, t_norm_z]))
+        valid_faces = []
+        for simplex in tri.simplices:
+            p0, p1, p2 = simplex
+            d01 = math.hypot(t_xs[p1] - t_xs[p0], t_ys[p1] - t_ys[p0])
+            d12 = math.hypot(t_xs[p2] - t_xs[p1], t_ys[p2] - t_ys[p1])
+            d20 = math.hypot(t_xs[p0] - t_xs[p2], t_ys[p0] - t_ys[p2])
+            if d01 <= max_edge_metric and d12 <= max_edge_metric and d20 <= max_edge_metric:
+                valid_faces.extend([int(p0), int(p1), int(p2)])
+        faces = valid_faces
 
     vertices = []
     vertex_colors = []
@@ -101,50 +128,79 @@ def export_3d_interactive_html(
         else:
             return [0.78, 0.76, 0.72]  # Grzbiety i skały
 
-    for i in range(len(nodes)):
-        vertices.extend([round(float(norm_x[i]), 3), round(float(norm_y[i]), 3), round(float(norm_z[i]), 3)])
-        h_norm = (zs[i] - cz_min) / (cz_max - cz_min) if (cz_max - cz_min) > 0 else 0.5
+    node_render_pos = {}
+    for i, (nid, _) in enumerate(terrain_nodes):
+        rx = round(float(t_norm_x[i]), 3)
+        ry = round(float(t_norm_y[i]), 3)
+        rz = round(float(t_norm_z[i]), 3)
+        vertices.extend([rx, ry, rz])
+        h_norm = (t_zs[i] - cz_min) / (cz_max - cz_min) if (cz_max - cz_min) > 0 else 0.5
         vertex_colors.extend(get_terrain_color(h_norm))
+        node_render_pos[nid] = (rx, ry, rz)
 
-    # Wyodrębnienie krawędzi szlaków (dokładne linie, subtelne uniesienie +0.035 aby nie nachodziły na trójkąty)
+    # Węzły szlaków na ich dokładnych oryginalnych pozycjach (zabezpieczone przed chowaniem pod trójkątami siatki)
+    trail_node_vertices = []
+    trail_nodes_count = len(trail_nodes)
+    if trail_nodes:
+        tr_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in trail_nodes], dtype=np.float64)
+        tr_ys = np.array([float(d.get("y_metric", d["y"])) for _, d in trail_nodes], dtype=np.float64)
+        tr_zs = np.array([float(d["z"]) for _, d in trail_nodes], dtype=np.float64)
+
+        tr_norm_x = ((tr_xs - cx) / scale) * 100.0
+        tr_norm_z = -((tr_ys - cy) / scale) * 100.0
+        tr_norm_y = ((tr_zs - cz_min) / scale) * 100.0 * 2.2
+
+        # Interpolacja wysokości powierzchni siatki terenu w miejscu szlaku za pomocą cKDTree (IDW k=4)
+        k_surf = min(4, len(terrain_nodes))
+        terrain_tree = scipy.spatial.cKDTree(np.column_stack([t_norm_x, t_norm_z]))
+        s_dists, s_idxs = terrain_tree.query(np.column_stack([tr_norm_x, tr_norm_z]), k=k_surf)
+        if k_surf == 1:
+            s_dists = s_dists[:, np.newaxis]
+            s_idxs = s_idxs[:, np.newaxis]
+
+        weights = 1.0 / np.maximum(s_dists, 1e-6) ** 2
+        surf_y = np.sum(weights * t_norm_y[s_idxs], axis=1) / np.sum(weights, axis=1)
+        vis_y = np.maximum(tr_norm_y, surf_y) + 0.06
+
+        for i, (nid, _) in enumerate(trail_nodes):
+            rx = round(float(tr_norm_x[i]), 3)
+            ry = round(float(vis_y[i]), 3)
+            rz = round(float(tr_norm_z[i]), 3)
+            node_render_pos[nid] = (rx, ry, rz)
+            trail_node_vertices.extend([rx, ry, rz])
+
+    # Wyodrębnienie krawędzi szlaków (czerwone) oraz krawędzi łącznikowych (szlak <-> siatka terenu)
     trail_edge_vertices = []
     trail_edges_count = 0
-    seen_undirected_edges = set()
+    seen_trail_edges = set()
+
+    connector_edge_vertices = []
+    connector_edges_count = 0
+    seen_connector_edges = set()
 
     for u, v, d in graph.edges(data=True):
-        is_trail = d.get("is_trail", False)
-        if isinstance(is_trail, str):
-            is_trail = is_trail.lower() in ["true", "1"]
-        if is_trail:
-            edge_key = tuple(sorted([u, v]))
-            if edge_key in seen_undirected_edges:
+        edge_type = d.get("edge_type")
+        is_trail = _is_truthy(d.get("is_trail", False))
+        if edge_type == "trail" or (edge_type is None and is_trail):
+            edge_key = (u, v) if u < v else (v, u)
+            if edge_key in seen_trail_edges:
                 continue
-            seen_undirected_edges.add(edge_key)
-
-            trail_edges_count += 1
-            if u in node_idx and v in node_idx:
-                iu = node_idx[u]
-                iv = node_idx[v]
-                trail_edge_vertices.extend([
-                    round(float(norm_x[iu]), 3), round(float(norm_y[iu]) + 0.035, 3), round(float(norm_z[iu]), 3),
-                    round(float(norm_x[iv]), 3), round(float(norm_y[iv]) + 0.035, 3), round(float(norm_z[iv]), 3)
-                ])
-
-    # Węzły szlaku (subtelne punkty)
-    trail_node_vertices = []
-    trail_nodes_count = 0
-    for node_id, d in nodes:
-        is_trail = d.get("is_trail", False)
-        if isinstance(is_trail, str):
-            is_trail = is_trail.lower() in ["true", "1"]
-        if is_trail:
-            trail_nodes_count += 1
-            i = node_idx[node_id]
-            trail_node_vertices.extend([
-                round(float(norm_x[i]), 3),
-                round(float(norm_y[i]) + 0.04, 3),
-                round(float(norm_z[i]), 3)
-            ])
+            seen_trail_edges.add(edge_key)
+            if u in node_render_pos and v in node_render_pos:
+                trail_edges_count += 1
+                ux, uy, uz = node_render_pos[u]
+                vx, vy, vz = node_render_pos[v]
+                trail_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
+        elif edge_type == "connector":
+            edge_key = (u, v) if u < v else (v, u)
+            if edge_key in seen_connector_edges:
+                continue
+            seen_connector_edges.add(edge_key)
+            if u in node_render_pos and v in node_render_pos:
+                connector_edges_count += 1
+                ux, uy, uz = node_render_pos[u]
+                vx, vy, vz = node_render_pos[v]
+                connector_edge_vertices.extend([ux, round(uy + 0.02, 3), uz, vx, round(vy + 0.02, 3), vz])
 
     data_payload = {
         "vertices": vertices,
@@ -152,17 +208,17 @@ def export_3d_interactive_html(
         "colors": vertex_colors,
         "trail_node_vertices": trail_node_vertices,
         "trail_edge_vertices": trail_edge_vertices,
+        "connector_edge_vertices": connector_edge_vertices,
         "stats": {
             "node_count": len(nodes),
+            "terrain_nodes_count": len(terrain_nodes),
             "edge_count": graph.number_of_edges(),
             "trail_nodes_count": trail_nodes_count,
             "trail_edges_count": trail_edges_count,
+            "connector_edges_count": connector_edges_count,
             "step_meters": round(float(step_meters), 1),
             "min_z": round(float(cz_min), 1),
             "max_z": round(float(cz_max), 1),
-            "lons": [round(float(l), 4) for l in lons],
-            "lats": [round(float(l), 4) for l in lats],
-            "zs": [round(float(z), 1) for z in zs]
         }
     }
 
@@ -335,11 +391,11 @@ def export_3d_interactive_html(
       <button class="btn-close" id="btn-close-panel" title="Schowaj panel">Schowaj</button>
     </div>
     <div class="stat-row">
-      <span>Węzły siatki (punkty):</span>
-      <span class="stat-val">{data_payload['stats']['node_count']:,}</span>
+      <span>Węzły siatki terenu:</span>
+      <span class="stat-val">{data_payload['stats']['terrain_nodes_count']:,}</span>
     </div>
     <div class="stat-row">
-      <span>Krawędzie terenu (ogółem):</span>
+      <span>Krawędzie ogółem:</span>
       <span class="stat-val">{data_payload['stats']['edge_count']:,}</span>
     </div>
     <div class="stat-row">
@@ -354,28 +410,37 @@ def export_3d_interactive_html(
     <div class="separator"></div>
 
     <div class="stat-row trail-stat">
-      <span>Węzły na szlakach:</span>
+      <span>Węzły szlaków (oryginalne):</span>
       <span class="stat-val red">{data_payload['stats']['trail_nodes_count']:,}</span>
     </div>
     <div class="stat-row trail-stat">
       <span>Odcinki szlaków:</span>
       <span class="stat-val red">{data_payload['stats']['trail_edges_count']:,}</span>
     </div>
+    <div class="stat-row">
+      <span>Łączniki szlak–teren:</span>
+      <span class="stat-val" style="color: #fbbf24;">{data_payload['stats']['connector_edges_count']:,}</span>
+    </div>
 
     <div class="legend-box">
       <span class="color-dot" style="background: #ff1e42;"></span>
-      <span>Czerwone linie: Szlaki turystyczne PTTK</span>
+      <span>Czerwone: Węzły i odcinki szlaków (oryginalne pozycje)</span>
+    </div>
+    <div class="legend-box">
+      <span class="color-dot" style="background: #f59e0b;"></span>
+      <span>Bursztynowe: Łączniki szlak–siatka terenu</span>
     </div>
 
     <div class="separator"></div>
 
-    <button class="btn btn-danger" id="toggle-trails">Przełącz linie szlaków (Czerwone)</button>
-    <button class="btn btn-secondary" id="toggle-trail-nodes">Pokaż / Ukryj punkty węzłowe</button>
-    <button class="btn" id="toggle-wireframe">Przełącz siatkę krawędzi (Wireframe)</button>
+    <button class="btn btn-danger" id="toggle-trails">Ukryj linie szlaków (Czerwone)</button>
+    <button class="btn btn-secondary" id="toggle-trail-nodes">Ukryj węzły szlaków (Czerwone)</button>
+    <button class="btn btn-secondary" id="toggle-connectors">Pokaż łączniki szlak–siatka</button>
+    <button class="btn" id="toggle-wireframe">Przełącz siatkę terenu (Wireframe)</button>
   </div>
 
   <script>
-    const data = {json.dumps(data_payload)};
+    const data = {json.dumps(data_payload, separators=(',', ':'))};
 
     // 1. Obsługa zwijania / rozwijania panelu
     const panel = document.getElementById('ui-panel');
@@ -424,7 +489,7 @@ def export_3d_interactive_html(
     fillLight.position.set(-60, 40, -40);
     scene.add(fillLight);
 
-    // 4. Geometria powierzchni stoku
+    // 4. Geometria powierzchni stoku (wyłącznie węzły siatki terenu)
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(data.vertices, 3));
     geometry.setAttribute('color', new THREE.Float32BufferAttribute(data.colors, 3));
@@ -441,13 +506,13 @@ def export_3d_interactive_html(
     terrainMesh.receiveShadow = true;
     scene.add(terrainMesh);
 
-    // 5. Czyste, ostre linie szlaków turystycznych (wyrazista czerwień)
+    // 5. Wyraziste, ostre linie szlaków turystycznych (czerwień)
     let trailLinesMesh = null;
     if (data.trail_edge_vertices && data.trail_edge_vertices.length > 0) {{
       const trailLinesGeom = new THREE.BufferGeometry();
       trailLinesGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.trail_edge_vertices, 3));
       const trailLinesMat = new THREE.LineBasicMaterial({{
-        color: 0xff1e42, // intensywna czerwień szlaku turystycznego
+        color: 0xff1e42,
         linewidth: 2,
         transparent: false,
         depthTest: true
@@ -456,52 +521,80 @@ def export_3d_interactive_html(
       scene.add(trailLinesMesh);
     }}
 
-    // 6. Subtelne punkty węzłowe szlaków (domyślnie ukryte, aby nie zasłaniać rzeźby terenu)
+    // 6. Czerwone węzły szlaków na oryginalnych współrzędnych (drobne, ostre punkty widoczne z bliska)
     let trailPointsMesh = null;
     if (data.trail_node_vertices && data.trail_node_vertices.length > 0) {{
       const trailPointsGeom = new THREE.BufferGeometry();
       trailPointsGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.trail_node_vertices, 3));
       const trailPointsMat = new THREE.PointsMaterial({{
-        size: 0.6,
-        color: 0xff4444,
+        size: 0.35,
+        color: 0xff2a4b,
         sizeAttenuation: true,
         transparent: true,
-        opacity: 0.85
+        opacity: 0.9
       }});
       trailPointsMesh = new THREE.Points(trailPointsGeom, trailPointsMat);
-      trailPointsMesh.visible = false; // Domyślnie linie są czyste bez plam punktowych
+      trailPointsMesh.visible = true;
       scene.add(trailPointsMesh);
     }}
 
-    // 7. Przełączanie widoczności szlaków
+    // 7. Krawędzie łącznikowe między węzłami szlaków a najbliższymi węzłami siatki terenu (domyślnie ukryte)
+    let connectorLinesMesh = null;
+    if (data.connector_edge_vertices && data.connector_edge_vertices.length > 0) {{
+      const connGeom = new THREE.BufferGeometry();
+      connGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.connector_edge_vertices, 3));
+      const connMat = new THREE.LineBasicMaterial({{
+        color: 0xf59e0b,
+        transparent: true,
+        opacity: 0.55,
+        depthTest: true
+      }});
+      connectorLinesMesh = new THREE.LineSegments(connGeom, connMat);
+      connectorLinesMesh.visible = false;
+      scene.add(connectorLinesMesh);
+    }}
+
+    // 8. Przełączanie widoczności linii szlaków
     let trailsVisible = true;
     const btnToggleTrails = document.getElementById('toggle-trails');
     if (btnToggleTrails) {{
       btnToggleTrails.addEventListener('click', () => {{
         trailsVisible = !trailsVisible;
         if (trailLinesMesh) trailLinesMesh.visible = trailsVisible;
+        btnToggleTrails.innerText = trailsVisible ? "Ukryj linie szlaków (Czerwone)" : "Pokaż linie szlaków (Czerwone)";
       }});
     }}
 
-    // 8. Przełączanie widoczności punktów węzłowych
-    let trailNodesVisible = false;
+    // 9. Przełączanie widoczności węzłów szlaków
+    let trailNodesVisible = true;
     const btnToggleNodes = document.getElementById('toggle-trail-nodes');
     if (btnToggleNodes) {{
       btnToggleNodes.addEventListener('click', () => {{
         trailNodesVisible = !trailNodesVisible;
         if (trailPointsMesh) trailPointsMesh.visible = trailNodesVisible;
-        btnToggleNodes.innerText = trailNodesVisible ? "Ukryj punkty węzłowe" : "Pokaż punkty węzłowe";
+        btnToggleNodes.innerText = trailNodesVisible ? "Ukryj węzły szlaków (Czerwone)" : "Pokaż węzły szlaków (Czerwone)";
       }});
     }}
 
-    // 9. Przełączanie siatki krawędzi (Wireframe)
+    // 10. Przełączanie widoczności krawędzi łącznikowych szlak–siatka
+    let connectorsVisible = false;
+    const btnToggleConnectors = document.getElementById('toggle-connectors');
+    if (btnToggleConnectors) {{
+      btnToggleConnectors.addEventListener('click', () => {{
+        connectorsVisible = !connectorsVisible;
+        if (connectorLinesMesh) connectorLinesMesh.visible = connectorsVisible;
+        btnToggleConnectors.innerText = connectorsVisible ? "Ukryj łączniki szlak–siatka" : "Pokaż łączniki szlak–siatka";
+      }});
+    }}
+
+    // 11. Przełączanie siatki krawędzi (Wireframe)
     let isWireframe = false;
     document.getElementById('toggle-wireframe').addEventListener('click', () => {{
       isWireframe = !isWireframe;
       material.wireframe = isWireframe;
     }});
 
-    // 10. Pętla renderująca
+    // 12. Pętla renderująca
     function animate() {{
       requestAnimationFrame(animate);
       controls.update();
@@ -524,4 +617,7 @@ def export_3d_interactive_html(
 
     print(f" -> Zapisano interaktywny model 3D (HTML/WebGL) w: {output_html_path}")
     if trail_nodes_count > 0 or trail_edges_count > 0:
-        print(f"    * Zaznaczono wyraziste linie szlaków: {trail_edges_count:,} odcinków (węzły: {trail_nodes_count:,}).")
+        print(
+            f"    * Zaznaczono szlaki na oryginalnych pozycjach: {trail_edges_count:,} odcinków, "
+            f"{trail_nodes_count:,} węzłów (łączników z siatką: {connector_edges_count:,})."
+        )

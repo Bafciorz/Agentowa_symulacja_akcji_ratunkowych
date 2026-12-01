@@ -37,10 +37,34 @@ def main():
         help="Ścieżka do pliku GeoJSON ze szlakami (domyślnie: data/trails/gorce_trails.geojson)"
     )
     parser.add_argument(
-        "--trail-buffer",
-        type=float,
+        "--dem-file",
+        type=str,
         default=None,
-        help="Szerokość strefy buforowej szlaku w metrach (domyślnie: 35% kroku siatki, min. 25m)"
+        help="Ścieżka do pliku rastra DEM GeoTIFF (domyślnie: data/dem/gorce_dem.tif)"
+    )
+    parser.add_argument(
+        "--trail-connect-k",
+        type=int,
+        default=4,
+        help="Liczba najbliższych węzłów siatki terenu łączonych z każdym punktem szlaku (domyślnie: 4)"
+    )
+    parser.add_argument(
+        "--trail-simplify",
+        type=float,
+        default=0.0,
+        help="Opcjonalna tolerancja uproszczenia geometrii szlaków w metrach (domyślnie: 0.0 = wszystkie oryginalne punkty)"
+    )
+    parser.add_argument(
+        "--keep-isolated-trails",
+        action="store_true",
+        default=False,
+        help="Wyłącza domyślne odfiltrowywanie odizolowanych fragmentów ścieżek niepołączonych z główną siecią szlaków"
+    )
+    parser.add_argument(
+        "--min-border-trail-length",
+        type=float,
+        default=500.0,
+        help="Minimalna długość [m] szlaku przyciętego na granicy mapy, aby go zachować (domyślnie: 500.0)"
     )
     parser.add_argument(
         "--off-trail-friction",
@@ -64,10 +88,13 @@ def main():
     print("=" * 80)
     print(" BUDOWA GRAFU TERENU ZE SZLAKAMI (MAPPER - 100% OFFLINE)")
     print("=" * 80)
-    print(f" Plik wejściowy z punktami: {points_path}")
-    print(f" Plik wejściowy szlaków:    {trails_path}")
-    print(f" Plik docelowy grafu:       {output_graph_path}")
-    print(f" Opór poza szlakiem:        {args.off_trail_friction}x")
+    print(f" Plik wejściowy z punktami:  {points_path}")
+    print(f" Plik wejściowy szlaków:     {trails_path}")
+    print(f" Plik docelowy grafu:        {output_graph_path}")
+    print(f" Tryb szlaków:               oryginalne węzły + łączniki do {args.trail_connect_k} najbliższych węzłów siatki")
+    print(f" Filtrowanie odizolowanych:  {'NIE (zachowaj wszystkie)' if args.keep_isolated_trails else f'TAK (główna sieć + brzegowe >= {args.min_border_trail_length:.0f} m)'}")
+    print(f" Uproszczenie szlaków:       {args.trail_simplify} m")
+    print(f" Opór poza szlakiem:         {args.off_trail_friction}x")
     print("=" * 80)
 
     if not points_path.is_file():
@@ -90,13 +117,17 @@ def main():
     # 1. Odczyt punktów
     points, metadata = mapper.load_terrain_points(str(points_path))
 
-    # 2. Budowa topologii z uwzględnieniem szlaków i oporu terenu
+    # 2. Budowa topologii z węzłami szlaków na oryginalnych pozycjach i oporem terenu
     G = mapper.build_network_graph(
         points,
         metadata=metadata,
         trails_path=trails_file_arg,
-        trail_buffer_meters=args.trail_buffer,
-        off_trail_friction=args.off_trail_friction
+        off_trail_friction=args.off_trail_friction,
+        dem_raster_path=args.dem_file,
+        trail_connect_k=args.trail_connect_k,
+        trail_simplify_tolerance=args.trail_simplify,
+        filter_isolated_trails=not args.keep_isolated_trails,
+        min_border_trail_meters=args.min_border_trail_length
     )
 
     # 3. Zapis do GraphML
@@ -108,17 +139,23 @@ def main():
     elevations = [d["z"] for _, d in nodes]
     slopes = [d["slope_degrees"] for _, _, d in edges]
     dists_3d = [d["distance_3d"] for _, _, d in edges]
+    terrain_nodes = sum(1 for _, d in nodes if d.get("node_type", "terrain") != "trail")
     trail_nodes = sum(1 for _, d in nodes if d.get("is_trail"))
-    trail_edges = sum(1 for _, _, d in edges if d.get("is_trail"))
+    terrain_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "terrain")
+    trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail" or d.get("is_trail"))
+    connector_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "connector")
     travel_times = [d.get("travel_time_min", 0.0) for _, _, d in edges]
 
     print("\n" + "=" * 80)
     print(" STATYSTYKI WYGENEROWANEGO GRAFU:")
     print("=" * 80)
-    print(f" Liczba węzłów (punktów w siatce):   {len(nodes):,}")
-    print(f"  * W tym na szlakach:               {trail_nodes:,}")
-    print(f" Liczba krawędzi (ścieżek marszu):  {len(edges):,}")
-    print(f"  * W tym krawędzie szlaków:        {trail_edges:,}")
+    print(f" Liczba węzłów ogółem:              {len(nodes):,}")
+    print(f"  * Węzły siatki terenu:            {terrain_nodes:,}")
+    print(f"  * Węzły szlaków (oryginalne):     {trail_nodes:,}")
+    print(f" Liczba krawędzi ogółem:            {len(edges):,}")
+    print(f"  * Krawędzie siatki terenu:        {terrain_edges:,}")
+    print(f"  * Krawędzie szlaków:              {trail_edges:,}")
+    print(f"  * Krawędzie łącznikowe (k={args.trail_connect_k}):     {connector_edges:,}")
     print(f" Średnia łączność węzła:            {len(edges)/len(nodes):.2f} krawędzi/węzeł")
     print(f" Zakres wysokości terenu n.p.m.:    min = {min(elevations):.1f} m, max = {max(elevations):.1f} m")
     print(f" Różnica wysokości (deniwelacja):   {max(elevations) - min(elevations):.1f} m")
