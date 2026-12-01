@@ -58,6 +58,15 @@ def test_poisson_arrival_delays_peak_vs_off_peak():
     off_peak_mean = np.mean(off_peak_delays)
     assert 228.0 < off_peak_mean < 252.0
 
+    # 3. Test granicy przed szczytem (godzina 09:58 -> sim_time = 118 min, 2 min przed szczytem 10:00):
+    # Dzięki metodzie przerzedzania Lewisa-Shedlera generator nie przeskakuje szczytu ze średnią 240 min!
+    pre_peak_delays = [
+        get_next_incident_delay(sim_time_minutes=118.0, start_hour=8.0, rng=rng)
+        for _ in range(sample_size)
+    ]
+    pre_peak_mean = np.mean(pre_peak_delays)
+    assert 58.0 < pre_peak_mean < 68.0
+
 
 def test_incident_category_proportions_and_triangular_bounds():
     """

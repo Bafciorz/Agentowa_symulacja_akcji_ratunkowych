@@ -37,8 +37,47 @@ class Rescuer:
         self.state: RescuerState = RescuerState.IDLE
         self.current_incident: Incident | None = None
         self.process: simpy.Process | None = None
+        # Pozycja pośrednia na krawędzi (u, v, ułamek_postępu_od_u_do_v) po przerwaniu marszu
+        self._mid_edge: tuple[Any, Any, float] | None = None
+        self._remaining_mobilization: float = 0.0
 
         self.dispatcher: Any = None
+
+    def _safe_reverse_edge_time(self, u: Any, v: Any, forward_time: float) -> float:
+        """Zwraca czas przejścia krawędzi powrotnej (v -> u) lub przybliżenie czasem przednim."""
+        try:
+            return self.routing_service.get_edge_travel_time(v, u, speed_factor=self.speed_factor)
+        except (KeyError, ValueError):
+            return forward_time
+
+    def estimate_eta(self, destination: Any) -> float:
+        """
+        Szacuje rzeczywisty czas dotarcia (ETA) ratownika do zadanego węzła z uwzględnieniem:
+        - ewentualnego położenia pomiędzy węzłami (po wcześniejszym przerwaniu marszu),
+        - czasu mobilizacji ochotnika.
+        """
+        mob_delay = 0.0
+        if self.state == RescuerState.MOBILIZING:
+            mob_delay = self._remaining_mobilization
+        elif self.is_volunteer and self.state == RescuerState.IDLE and self.current_node == self.base_node:
+            mob_delay = 5.0
+
+        if self._mid_edge is None:
+            return mob_delay + self.routing_service.get_travel_time(
+                self.current_node, destination, speed_factor=self.speed_factor
+            )
+
+        u, v, frac = self._mid_edge
+        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
+        t_vu = self._safe_reverse_edge_time(u, v, t_uv)
+
+        via_v = (1.0 - frac) * t_uv + self.routing_service.get_travel_time(
+            v, destination, speed_factor=self.speed_factor
+        )
+        via_u = frac * t_vu + self.routing_service.get_travel_time(
+            u, destination, speed_factor=self.speed_factor
+        )
+        return mob_delay + min(via_v, via_u)
 
     def assign_incident (self, incident: Incident) -> simpy.Process:
         """
@@ -54,24 +93,97 @@ class Rescuer:
             self.process = self.env.process(self._mission_lifecycle())
         return self.process
 
+    def _resolve_mid_edge(self, destination: Any) -> Generator[Timeout, Any, bool]:
+        """
+        Dokończenie lub zawrócenie z częściowo pokonanej krawędzi (brak teleportacji przy Interrupt).
+        """
+        if self._mid_edge is None:
+            return True
+
+        u, v, frac = self._mid_edge
+        t_uv = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
+        t_vu = self._safe_reverse_edge_time(u, v, t_uv)
+
+        via_v = (1.0 - frac) * t_uv + self.routing_service.get_travel_time(
+            v, destination, speed_factor=self.speed_factor
+        )
+        via_u = frac * t_vu + self.routing_service.get_travel_time(
+            u, destination, speed_factor=self.speed_factor
+        )
+
+        if via_v <= via_u:
+            rem_time = max(0.0, (1.0 - frac) * t_uv)
+            t0 = self.env.now
+            try:
+                if rem_time > 0.0:
+                    yield self.env.timeout(rem_time)
+                self.current_node = v
+                self._mid_edge = None
+                return True
+            except simpy.Interrupt as inter:
+                dt = self.env.now - t0
+                new_frac = min(1.0, frac + (dt / t_uv if t_uv > 0 else 1.0))
+                if new_frac >= 1.0 - 1e-9:
+                    self.current_node = v
+                    self._mid_edge = None
+                else:
+                    self._mid_edge = (u, v, new_frac)
+                print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
+                return False
+        else:
+            rem_time = max(0.0, frac * t_vu)
+            t0 = self.env.now
+            try:
+                if rem_time > 0.0:
+                    yield self.env.timeout(rem_time)
+                self.current_node = u
+                self._mid_edge = None
+                return True
+            except simpy.Interrupt as inter:
+                dt = self.env.now - t0
+                new_frac = max(0.0, frac - (dt / t_vu if t_vu > 0 else 1.0))
+                if new_frac <= 1e-9:
+                    self.current_node = u
+                    self._mid_edge = None
+                else:
+                    self._mid_edge = (u, v, new_frac)
+                print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
+                return False
+
     def _travel_to(self, destination) -> Generator[Timeout, Any, bool]:
         """
-        pojedynczy krok
-        :param destination:
-        :return: bool
+        Pokonuje trasę do węzła docelowego z dokładnym zachowaniem pozycji na krawędziach
+        w przypadku przerwania (simpy.Interrupt).
         """
-        path = self.routing_service.get_path(self.current_node, destination)
+        if self._mid_edge is not None:
+            resolved = yield from self._resolve_mid_edge(destination)
+            if not resolved:
+                return False
+
+        path = self.routing_service.get_path(self.current_node, destination, speed_factor=self.speed_factor)
         if len(path) <= 1:
             return True
         for i in range(len(path) - 1):
             u = path[i]
             v = path[i + 1]
             t_edge = self.routing_service.get_edge_travel_time(u, v, speed_factor=self.speed_factor)
+            t0 = self.env.now
             try:
                 yield self.env.timeout(t_edge)
                 self.current_node = v
+                self._mid_edge = None
             except simpy.Interrupt as inter:
-                self.current_node = v
+                dt = self.env.now - t0
+                frac = min(1.0, max(0.0, dt / t_edge)) if t_edge > 0 else 1.0
+                if frac >= 1.0 - 1e-9:
+                    self.current_node = v
+                    self._mid_edge = None
+                elif frac <= 1e-9:
+                    self.current_node = u
+                    self._mid_edge = None
+                else:
+                    self.current_node = u
+                    self._mid_edge = (u, v, frac)
                 print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
         return True
@@ -80,11 +192,24 @@ class Rescuer:
         """
         Cykl życia pojedynczej misji ratunkowej w czasie SimPy.
         """
-        # 1. MOBILIZACJA: jeśli to ochotnik wzywany z bazy/domu
-        if self.is_volunteer and self.current_node == self.base_node:
+        # 1. MOBILIZACJA: jeśli to ochotnik wzywany z bazy/domu (odporna na przerwania Triage)
+        if self.is_volunteer and self.current_node == self.base_node and self._mid_edge is None:
             self.state = RescuerState.MOBILIZING
+            self._remaining_mobilization = 5.0
             print(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja (5 min)...")
-            yield self.env.timeout(5.0)
+            while self._remaining_mobilization > 1e-9:
+                t0 = self.env.now
+                try:
+                    yield self.env.timeout(self._remaining_mobilization)
+                    self._remaining_mobilization = 0.0
+                except simpy.Interrupt as inter:
+                    elapsed = self.env.now - t0
+                    self._remaining_mobilization = max(0.0, self._remaining_mobilization - elapsed)
+                    print(
+                        f"[{self.env.now:.1f} min] {self.agent_id}: Przekierowanie w trakcie mobilizacji! ({inter.cause})"
+                    )
+                    if self.current_incident is None:
+                        break
 
         # 2. EN_ROUTE: Marsz do poszkodowanego
         while True:

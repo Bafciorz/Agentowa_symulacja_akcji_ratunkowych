@@ -66,11 +66,12 @@ DEFAULT_SEARCH_NODE_WEIGHTS: Dict[str, float] = {
 
 class PoissonArrivalProcess(AbstractArrivalProcess):
     """
-    Niejednorodny proces Poissona (NHPP).
-    Czasy oczekiwania (Delta t) losowane z rozkładu wykładniczego:
-    Delta t ~ Exponential(scale=mu), gdzie:
-    - w godzinach szczytu (peak_start - peak_end): mu = peak_mean (np. 60 min),
-    - poza szczytem: mu = off_peak_mean (np. 240 min).
+    Niejednorodny proces Poissona (NHPP) realizowany dokładną metodą przerzedzania
+    Lewisa-Shedlera (Thinning Algorithm).
+
+    Eliminuje błąd przeskoku przedziałów czasowych na granicach szczytu (np. o 09:58):
+    kandydaci losowani są z natężeniem maksymalnym lambda_max = max(1/peak_mean, 1/off_peak_mean)
+    i akceptowani z prawdopodobieństwem lambda(t) / lambda_max.
     """
 
     def __init__(
@@ -87,6 +88,12 @@ class PoissonArrivalProcess(AbstractArrivalProcess):
         self.peak_start = peak_start
         self.peak_end = peak_end
 
+    def _is_peak(self, sim_time_minutes: float) -> bool:
+        hour_of_day = (self.start_hour + (sim_time_minutes / 60.0)) % 24.0
+        if self.peak_start <= self.peak_end:
+            return self.peak_start <= hour_of_day < self.peak_end
+        return hour_of_day >= self.peak_start or hour_of_day < self.peak_end
+
     def get_next_delay(
         self,
         sim_time_minutes: float,
@@ -95,12 +102,21 @@ class PoissonArrivalProcess(AbstractArrivalProcess):
         if rng is None:
             rng = np.random.default_rng()
 
-        hour_of_day = (self.start_hour + (sim_time_minutes / 60.0)) % 24.0
-        is_peak = (self.peak_start <= hour_of_day < self.peak_end)
-        mean_delay = self.peak_mean if is_peak else self.off_peak_mean
+        lambda_peak = 1.0 / max(self.peak_mean, 1e-6)
+        lambda_off = 1.0 / max(self.off_peak_mean, 1e-6)
+        lambda_max = max(lambda_peak, lambda_off)
+        min_scale = 1.0 / lambda_max
 
-        delay = float(rng.exponential(scale=mean_delay))
-        return max(delay, 0.1)
+        if abs(lambda_peak - lambda_off) < 1e-12:
+            return max(float(rng.exponential(scale=min_scale)), 0.1)
+
+        elapsed = 0.0
+        while True:
+            elapsed += float(rng.exponential(scale=min_scale))
+            candidate_time = sim_time_minutes + elapsed
+            lambda_t = lambda_peak if self._is_peak(candidate_time) else lambda_off
+            if lambda_t >= lambda_max or float(rng.random()) < (lambda_t / lambda_max):
+                return max(elapsed, 0.1)
 
 
 class ConstantArrivalProcess(AbstractArrivalProcess):

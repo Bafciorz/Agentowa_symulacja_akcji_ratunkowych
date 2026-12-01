@@ -393,20 +393,30 @@ def run_simulation_evaluation(
 
     env.run(until=sim_until)
 
-    # 6. Agregacja metryk
+    # 6. Agregacja metryk (z uwzględnieniem cenzurowania prawostronnego dla wezwań nieosiągniętych)
     response_times = [inc.response_time for inc in incidents if inc.response_time is not None]
     critical_times = [
         inc.response_time for inc in incidents
         if inc.priority == Priority.CRITICAL and inc.response_time is not None
     ]
 
+    effective_times = [
+        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, 240.0)
+        for inc in incidents
+    ]
+    effective_critical_times = [
+        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, 240.0)
+        for inc in incidents
+        if inc.priority == Priority.CRITICAL
+    ]
+
     resolved_count = sum(1 for inc in incidents if inc.is_resolved)
     unresolved_count = len(incidents) - resolved_count
 
-    mean_resp = float(np.mean(response_times)) if response_times else 999.0
-    median_resp = float(np.median(response_times)) if response_times else 999.0
-    p95_resp = float(np.percentile(response_times, 95)) if response_times else 999.0
-    p95_crit = float(np.percentile(critical_times, 95)) if critical_times else mean_resp
+    mean_resp = float(np.mean(effective_times)) if effective_times else 999.0
+    median_resp = float(np.median(effective_times)) if effective_times else 999.0
+    p95_resp = float(np.percentile(effective_times, 95)) if effective_times else 999.0
+    p95_crit = float(np.percentile(effective_critical_times, 95)) if effective_critical_times else mean_resp
 
     return SimulationResults(
         allocation=normalized_allocation,

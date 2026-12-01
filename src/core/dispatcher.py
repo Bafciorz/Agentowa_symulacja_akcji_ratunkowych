@@ -39,17 +39,16 @@ class Dispatcher:
         available = [r for r in self.rescuers if r.state in [RescuerState.IDLE, RescuerState.RETURNING]]
 
         if available:
-            # Sortujemy ratowników według najkrótszego czasu dotarcia (ETA)
-            available.sort(key=lambda r: self.routing_service.get_travel_time(r.current_node, incident.target_node,
-                                                                              r.speed_factor))
+            # Sortujemy ratowników według najkrótszego rzeczywistego czasu dotarcia (ETA)
+            available.sort(key=lambda r: self._estimate_rescuer_eta(r, incident.target_node))
             to_dispatch = available[:needed]
             for rescuer in to_dispatch:
                 self._dispatch_rescuer(rescuer, incident)
             needed = incident.required_rescuers - len(incident.assigned_rescuers)
 
-        # 3. Jeśli nadal brakuje ratowników, a priorytet jest wysoki -> triage / wywłaszczenie
+        # 3. Jeśli nadal brakuje ratowników, a priorytet jest wysoki -> triage / wywłaszczenie w pętli
         if needed > 0 and incident.priority >= Priority.HIGH:
-            if self._try_preemption(incident):
+            while needed > 0 and self._try_preemption(incident):
                 needed -= 1
 
         # 4. Jeśli nadal brakuje ratowników -> zgłoszenie trafia do kolejki oczekujących
@@ -63,10 +62,15 @@ class Dispatcher:
             if incident in self.pending_incidents:
                 self.pending_incidents.remove(incident)
 
+    def _estimate_rescuer_eta(self, rescuer: Rescuer, target_node) -> float:
+        if hasattr(rescuer, "estimate_eta"):
+            return rescuer.estimate_eta(target_node)
+        return self.routing_service.get_travel_time(rescuer.current_node, target_node, rescuer.speed_factor)
+
     def _find_fastest_rescuer(self, candidates: List[Rescuer], target_node) -> Rescuer:
         return min(
             candidates,
-            key=lambda r: self.routing_service.get_travel_time(r.current_node, target_node, r.speed_factor)
+            key=lambda r: self._estimate_rescuer_eta(r, target_node)
         )
 
     def _dispatch_rescuer(self, rescuer: Rescuer, incident: Incident):
@@ -77,15 +81,25 @@ class Dispatcher:
             rescuer.assign_incident(incident)
 
     def _try_preemption(self, critical_incident: Incident) -> bool:
+        preemptible_states = {RescuerState.EN_ROUTE, RescuerState.MOBILIZING, RescuerState.SEARCHING}
         candidates = [
             r for r in self.rescuers
-            if r.state == RescuerState.EN_ROUTE
-               and r.current_incident
+            if r.state in preemptible_states
+               and r.current_incident is not None
+               and r.current_incident != critical_incident
                and r.current_incident.priority < critical_incident.priority
         ]
         if not candidates:
             return False
-        victim_rescuer = min(candidates, key=lambda r: r.current_incident.priority)
+
+        # Najpierw najniższy priorytet porzucanej akcji, a w razie remisu najkrótsze ETA do nowego celu
+        victim_rescuer = min(
+            candidates,
+            key=lambda r: (
+                int(r.current_incident.priority),
+                self._estimate_rescuer_eta(r, critical_incident.target_node)
+            )
+        )
         old_incident = victim_rescuer.current_incident
         print(f"[{self.env.now:.1f} min] [TRIAGE PREEMPTION] Wywłaszczenie {victim_rescuer.agent_id}! "
               f"Porzuca {old_incident.incident_id} ({old_incident.priority.name}) "
