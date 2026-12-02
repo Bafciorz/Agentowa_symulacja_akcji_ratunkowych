@@ -1,5 +1,5 @@
 import enum
-from typing import Union, List, Dict, Optional
+from typing import Any, Union, List, Dict, Optional
 import simpy
 from dataclasses import dataclass, field
 
@@ -25,6 +25,8 @@ class Incident:
     description: str = ""
     first_arrival_time: Optional[float] = None
     resolved_time: Optional[float] = None
+    lost_person: Optional[Any] = None
+    report_delay_min: float = 0.0
 
     arrival_events: List[simpy.Event] = field(default_factory=list)
     _rescuer_arrival_map: Dict[str, simpy.Event] = field(default_factory=dict)

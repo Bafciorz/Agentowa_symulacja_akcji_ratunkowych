@@ -1,12 +1,15 @@
 """
 Podpakiet rescuee (model ruchu i budżetu energetycznego osoby zaginionej):
-- rescuee_state.py: RescueeState, RescueeBehaviorState, StepResult
+- rescuee_state.py: RescueeState, RescueeBehaviorState, LostPersonCategory, InjurySeverity, StepResult
 - energy_model.py: AbstractEnergyModel, PandolfEnergyModel
 - movement_policy.py: AbstractMovementPolicy, TerrainEnergyMovementPolicy
 - rescuee_routing.py: RescueeRoutingService
+- lpb_simulator.py: AbstractLostPersonSimulator, LPBLostPersonSimulator (szkielet LPB do edycji)
 """
 
 from src.routing.rescuee.rescuee_state import (
+    InjurySeverity,
+    LostPersonCategory,
     RescueeBehaviorState,
     RescueeState,
     StepResult,
@@ -22,8 +25,14 @@ from src.routing.rescuee.movement_policy import (
     TerrainEnergyMovementPolicy,
 )
 from src.routing.rescuee.rescuee_routing import RescueeRoutingService
+from src.routing.rescuee.lpb_simulator import (
+    AbstractLostPersonSimulator,
+    LPBLostPersonSimulator,
+)
 
 __all__ = [
+    "LostPersonCategory",
+    "InjurySeverity",
     "RescueeBehaviorState",
     "RescueeState",
     "StepResult",
@@ -34,4 +43,6 @@ __all__ = [
     "MovementDecision",
     "TerrainEnergyMovementPolicy",
     "RescueeRoutingService",
+    "AbstractLostPersonSimulator",
+    "LPBLostPersonSimulator",
 ]

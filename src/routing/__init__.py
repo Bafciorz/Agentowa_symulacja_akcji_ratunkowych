@@ -24,6 +24,10 @@ except ImportError:
 
 try:
     from src.routing.rescuee import (
+        AbstractLostPersonSimulator,
+        InjurySeverity,
+        LPBLostPersonSimulator,
+        LostPersonCategory,
         RescueeRoutingService,
         RescueeState,
         RescueeBehaviorState,
@@ -31,6 +35,10 @@ try:
         TerrainEnergyMovementPolicy,
     )
 except ImportError:
+    AbstractLostPersonSimulator = None
+    InjurySeverity = None
+    LPBLostPersonSimulator = None
+    LostPersonCategory = None
     RescueeRoutingService = None
     RescueeState = None
     RescueeBehaviorState = None
@@ -45,6 +53,10 @@ __all__ = [
     "GorceTrailRoutingService",
     "build_gorce_trails_graph",
     "GORCE_TRAIL_NODES",
+    "AbstractLostPersonSimulator",
+    "InjurySeverity",
+    "LPBLostPersonSimulator",
+    "LostPersonCategory",
     "RescueeRoutingService",
     "RescueeState",
     "RescueeBehaviorState",

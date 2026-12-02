@@ -1,7 +1,7 @@
 # DECYZJE ARCHITEKTONICZNE I WSKAZÓWKI PROJEKTOWE (KOMPENDIUM ZESPOŁU)
 **Projekt:** Agentowa Symulacja Górskich Akcji Ratowniczych GOPR w Pasmie Gorców (DES SimPy + ABM)  
 **Zespół:** Jakub Bafia, Wiktor Bukowski, Tomasz Chmielowski  
-**Ostatnia aktualizacja:** 2026-12-02
+**Ostatnia aktualizacja:** 2026-12-03
 
 > Ten dokument stanowi **jedyne źródło prawdy** o tym, w którą stronę idzie projekt, jakie założenia są zamrożone oraz jakich pułapek technicznych unikać przy implementacji poszczególnych modułów.
 
@@ -11,7 +11,7 @@
 Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium **Simulation-Optimization** dla Grupy Podhalańskiej GOPR w Gorcach:
 1. **Strumień zdarzeń jest mieszany:**
    - **70–80% to zdarzenia wypadkowe/medyczne o znanej lokalizacji** (`LOW` – drobne urazy, `HIGH` – ciężkie urazy wymagające min. 2 ratowników i noszy z synchronizacją `simpy.AllOf`, `CRITICAL` – NZK/głęboka hipotermia uruchamiające wywłaszczenie Triage `simpy.Interrupt`),
-   - **20–30% to poszukiwania osób zaginionych (`SEARCH` – WiSAR)**, gdzie dyspozytor zna wyłącznie ostatni znany punkt na szlaku (**LKP**), a zaginiony przemieszcza się w terenie przed zgłoszeniem oraz w trakcie akcji.
+   - **20–30% to poszukiwania osób zaginionych (`SEARCH` – WiSAR)**, gdzie dyspozytor zna wyłącznie ostatni znany punkt (**LKP**), a końcowe położenie i stan zaginionego na moment wyruszenia patrolu (`time_until_patrol_min`) wyznacza jednorazowo model LPB z uwzględnieniem terenu, wody, kontuzji oraz budżetu energetycznego.
 2. **Problem optymalizacyjny to *Joint Facility Location & Staffing*:**
    - Nie wybieramy baz w losowych krzakach na siatce 95 tys. punktów. Tworzymy **katalog ~12–20 realnych lokalizacji kandydujących** (istniejące stacje GOPR + sensowne miejsca na dyżurki sezonowe/kontenerowe: przełęcze drogowe, wyloty dolin, schroniska, górne stacje wyciągów).
    - Przy stałym limicie zasobów (np. maks. $P = 3\text{--}4$ otwarte bazy jednocześnie, pula np. 6 zawodowców, 6 ochotników, 2 quady) optymalizator szuka **najlepszego rozmieszczenia baz ORAZ najlepszego podziału ludzi i sprzętu**, minimalizując wskaźnik $J$ (średni czas dotarcia + $1.5 \cdot P_{95}$ dla stanów `CRITICAL` + kary za nieobsłużone wezwania).
@@ -23,15 +23,16 @@ Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium
 ### Założenia
 * **Zostajemy przy pełnej rozdzielczości siatki DEM `100 m`** (94 750 węzłów, 754 230 krawędzi z `data/dem/terrain_points.json` i `data/trails/gorce_trails.geojson`).
 * **Format binarny `.pkl` zamiast `.graphml`:** Plik XML `.graphml` (366 MB) ładuje się kilkanaście sekund i służy wyłącznie do zewnętrznego eksportu 3D. Na potrzeby symulacji i optymalizatora zapisujemy/ładujemy gotowy obiekt grafu przez `pickle` (`data/trails/gorce_terrain_grid.pkl`, czas odczytu `< 1 s`).
-* **Statyczne wagi krawędzi wyliczane raz (bez pogody):**  
-  Rezygnujemy z liczenia kątów i wzoru Lorentza w trakcie działania SimPy. Każda krawędź `(u, v)` ma zapisane na stałe:
-  * `distance_2d`, `distance_3d`, `elevation_change` ($\Delta h$ w metrach),
+* **Statyczne wagi krawędzi i geometria wyliczane raz (bez pogody):**  
+  Rezygnujemy z liczenia kątów i krzywej Lorentza od zera w trakcie działania SimPy. Na wierzchołkach przechowujemy `x_metric`, `y_metric` (z fallbackiem `x`, `y`) oraz `z`, natomiast na krawędzi `(u, v)` zapisujemy:
+  * `distance_2d`, `distance_3d`, `elevation_change` ($\Delta h$ w metrach) oraz `slope_ratio` ($S = \Delta h / D_{2D}$),
   * `on_path: bool` (`True` na szlaku/drodze, `False` poza szlakiem — **ujednolicona nazwa w całym repozytorium!**),
-  * `eta_roughness: float` (`1.0` na szlaku, wyższy opór w lesie/wiatrołomach),
-  * **`base_time_min: float`** — bazowy czas przejścia pieszego [min] z krzywej Campbella-Sullivana / Lorentza dla `k_env = 1.0` i `speed_factor = 1.0` (niski na szlaku, 3–4x wyższy poza szlakiem $\to$ ratownik naturalnie trzyma się szlaku),
+  * `eta_roughness: float` (`1.0` na szlaku, wyższy opór w lesie/wiatrołomach) i `steep_slope_factor: float` (domyślnie `1.0`),
+  * **`edge_time_constant_min: float`** (w planach także jako `base_time_min`) — stała czasowa przejścia pieszego [min] z krzywej Lorentza / Campbella-Sullivana dla `k_env = 1.0` i `speed_factor = 1.0` (`TerrainRoutingService.precompute_edge_constant`),
   * **`quad_accessible: bool`** — `True` tylko na szlakach/drogach przejezdnych o umiarkowanym nachyleniu; `False` poza szlakiem w lesie.
 * **Pogoda i prędkość ratownika doliczane w locie ($O(1)$):**
-  $$t_{\text{real}}(u, v) = \frac{\text{base\_time\_min}(u, v)}{\text{weather.env\_modifier} \cdot \text{speed\_factor}}$$
+  $$t_{\text{real}}(u, v) = \min\left(\frac{\text{edge\_time\_constant\_min}(u, v)}{\text{weather.env\_modifier} \cdot \text{speed\_factor}},\ \frac{D_{3D}}{3.0}\right)$$
+  *(gdzie `weather` i `speed_factor` są podawane dynamicznie w runtime).*
 
 ### Wskazówki implementacyjne i pułapki
 1. **Jednostki w heurystyce A\*:** Wagi krawędzi są w **minutach**, więc funkcja heurystyczna $h(u, \text{cel})$ w `nx.astar_path` również **musi zwracać minuty, a nie metry**:
@@ -58,16 +59,28 @@ Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium
 
 ---
 
-## 4. DECYZJA 3: Integracja `LostPerson` i Poszukiwań (`RescuerState.SEARCHING`)
+## 4. DECYZJA 3: Integracja `LostPerson` (LPB) i Poszukiwań (`SearchManager` / `RescuerState.SEARCHING`)
 
 ### Założenia
-* **`LostPerson` nie korzysta z A\*:** Porusza się lokalnie po 8 sąsiadach (`G.neighbors`), korzystając ze statycznych atrybutów krawędzi (`on_path`, `elevation_change`, `distance_2d`, `distance_3d`, `base_time_min`), budżetu energetycznego **Pandolfa (1977)** [kJ] oraz stanów Markowa (`ROUTE_TRAVELING` $\to$ `OFF_PATH_WANDERING` $\to$ `DRAINAGE_FOLLOWING` $\to$ `STAYING_PUT` / `IMMOBILIZED`).
-* **Punkt LKP na szlaku + opóźnienie zgłoszenia:**  
-  Dla wezwania `SEARCH` losujemy punkt LKP na szlaku/grani. Przed wysłaniem ratowników wywołujemy `lost_person.simulate_pre_report_movement(delay_min)` (np. 45–120 min marszu przed alarmem), a od chwili zgłoszenia uruchamiamy równoległy proces `env.process(lost_person.wander_process(env))`.
-* **Wykrywanie po dystansie w metrach (`hypot` na `x_metric`, `y_metric`):**  
-  Na siatce `100 m` nie wymagamy dokładnej równości `rescuer.current_node == lost_person.current_node`. Sprawdzamy dystans euklidesowy:
-  $$\text{dist\_m} = \sqrt{(x_r - x_l)^2 + (y_r - y_l)^2} \le R_{\text{detect}}(\text{weather})$$
-  gdzie promień wykrycia $R_{\text{detect}}$ zależy od widoczności i pogody (np. `250 m` w dobrych warunkach, `100 m` we mgle/śnieżycy/nocy) z uwzględnieniem prawdopodobieństwa wykrycia (POD). Dystans sprawdzamy zarówno po kroku ratownika, jak i po kroku zaginionego.
+* **`LostPerson` nie korzysta z A\*:** Porusza się lokalnie po sąsiadach w grafie, korzystając ze statycznych atrybutów krawędzi (`on_path`, `elevation_change`, `distance_2d`, `distance_3d`, `eta_roughness`, `edge_time_constant_min`, `is_stream`), budżetu energetycznego **Pandolfa (1977)** [kJ] (`PandolfEnergyModel`) oraz maszyny stanów Markowa LPB.
+* **Jednorazowe wyznaczenie położenia końcowego (`LPBLostPersonSimulator.predict_final_location`):**
+  * Dla wezwania `SEARCH` zamiast ciągłej symulacji w trakcie marszu patrolu wywołujemy **raz** `predict_final_location(starting_node, time_until_patrol_min, ...)` (lub fasadę `LostPerson.resolve_final_location(...)`), gdzie `time_until_patrol_min` oznacza czas od wypadku do wyruszenia patrolu.
+  * Wewnątrz funkcja wykonuje pętlę kroków aż do osiągnięcia `time_until_patrol_min` (z proporcjonalnym przycinaniem ostatniego kroku pod budżet czasu lub resztę energii — bez przekroczenia limitu) lub wcześniejszego uziemienia (`is_mobile = False`, `IMMOBILIZED`).
+  * Dotychczasowe API ciągłe (`RescueeRoutingService.simulate_pre_report_movement` i `wander_process`) zostaje zachowane równolegle do scenariuszy SimPy.
+* **Kategorie LPB, stany behawioralne i woda (`src/routing/rescuee/`):**
+  * Obsługiwane kategorie `LostPersonCategory` (`HIKER`, `GATHERER`, `TRAIL_RUNNER`, `DEMENTIA`, `BACKCOUNTRY_SKIER`, `CHILD`) są sparametryzowane centralnie w słowniku `CATEGORY_PROFILES` (`CategoryProfile`: tempo bazowe, trzymanie szlaku, bezwładność kierunku CRW, relacja do wody, ryzyko urazu).
+  * Stany `RescueeBehaviorState`: `ROUTE_TRAVELING`, `OFF_PATH_WANDERING`, `DRAINAGE_FOLLOWING`, `VIEW_ENHANCING`, `STAYING_PUT`, `IMMOBILIZED` (oraz zarezerwowane w enumie `DIRECTION_TRAVELING`).
+  * Flaga `is_on_trail` zachowuje pamięć przebywania na szlaku podczas tymczasowego postoju `STAYING_PUT`; brak latarki (`has_flashlight=False`) przy widoczności `< 50 m` kieruje osobę głównie w `STAYING_PUT`, a śnieg (`snow_cm > 10–15 cm`) zwiększa utratę szlaku i wydatek Pandolfa.
+  * Krawędzie i węzły z wodą (`is_stream` / `near_water` / `water_proximity`) przyciągają w trybie `DRAINAGE_FOLLOWING` i aktualizują `state.near_water`; dla `DEMENTIA` cieki działają jako bariera (`0.35`).
+* **Kontuzje i wyczerpanie energii:**
+  * Na każdej pokonanej krawędzi funkcja hazardu (`evaluate_injury_risk`: dystans 3D, `eta_roughness`, nachylenie, `env_modifier`, ciek wodny $\gamma_{\text{stream}} = 2.5$, zmęczenie, ciemność bez latarki) losuje `InjurySeverity` (`NONE`, `MINOR`, `MODERATE`, `SEVERE`).
+  * `apply_injury` działa idempotentnie i monotonicznie względem `base_speed_factor`: `MINOR` obniża tempo (`0.55`) i blokuje `VIEW_ENHANCING`, `MODERATE` obniża tempo (`0.22`) i ogranicza ruch do łagodnego zejścia / postoju, a `SEVERE` oraz `energy <= 0.0` natychmiast unieruchamiają osobę w miejscu (`is_mobile = False`, `IMMOBILIZED`).
+* **Wykrywanie i przeszukiwanie (`SearchManager` w `src/sar/search_manager.py`):**
+  * Na siatce `100 m` wykrycie nie wymaga dokładnej równości węzłów — sprawdzamy dystans euklidesowy na `x_metric`, `y_metric`:
+    $$\text{dist\_m} = \sqrt{(x_r - x_l)^2 + (y_r - y_l)^2} \le R_{\text{detect}}(\text{weather})$$
+    gdzie $R_{\text{detect}}$ wynosi `250 m` (widoczność $\ge 50\text{ m}$) lub `100 m` (mgła/noc $< 50\text{ m}$), z probabilistycznym testem `POD` (`base_pod = 0.85` skalowanym widocznością i szorstkością terenu).
+  * `choose_search_step` wybiera kolejne węzły dla patrolu, preferując nieodwiedzonych sąsiadów, zejście w dół dolin, cieki wodne i bliskość LKP.
+  * Pola `Incident.lost_person` oraz `Incident.report_delay_min` przygotowano pod integrację z `Rescuer._mission_lifecycle` (`RescuerState.SEARCHING`), która stanowi kolejny krok wdrożenia.
 
 ---
 

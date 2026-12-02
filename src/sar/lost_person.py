@@ -3,6 +3,9 @@ import networkx as nx
 import numpy as np
 
 from src.routing.rescuee import (
+    AbstractLostPersonSimulator,
+    InjurySeverity,
+    LostPersonCategory,
     RescueeBehaviorState,
     RescueeRoutingService,
     RescueeState,
@@ -16,7 +19,7 @@ class LostPerson:
     """
     Cienka fasada (adapter) obiektu zaginionego turysty dla modułu SAR / SimPy.
     Deleguje fizykę ruchu, budżet energetyczny Pandolfa i wybór kolejnych węzłów
-    do RescueeRoutingService oraz RescueeState z pakietu src.routing.rescuee.
+    do RescueeRoutingService / AbstractLostPersonSimulator oraz RescueeState.
     """
 
     def __init__(
@@ -28,10 +31,15 @@ class LostPerson:
         body_mass_kg: float = 75.0,
         load_mass_kg: float = 5.0,
         fatigue_ratio: float = 0.35,
+        category: LostPersonCategory = LostPersonCategory.HIKER,
+        injury: InjurySeverity = InjurySeverity.NONE,
+        has_flashlight: bool = True,
         graph: Optional[nx.DiGraph] = None,
         routing_service: Optional[AbstractRoutingService] = None,
+        lpb_simulator: Optional[AbstractLostPersonSimulator] = None,
     ):
         self.lost_delay_min = float(lost_delay_min)
+        self.lpb_simulator = lpb_simulator
         self.state = RescueeState(
             starting_node=lkp_node,
             initial_energy=energy,
@@ -39,6 +47,10 @@ class LostPerson:
             body_mass_kg=body_mass_kg,
             load_mass_kg=load_mass_kg,
             fatigue_ratio=fatigue_ratio,
+            category=category,
+            injury=injury,
+            has_flashlight=has_flashlight,
+            report_delay_min=self.lost_delay_min,
         )
         self._service: Optional[RescueeRoutingService] = (
             RescueeRoutingService(graph_or_path=graph, routing_service=routing_service)
@@ -94,6 +106,33 @@ class LostPerson:
         return self.state.behavior_state
 
     @property
+    def category(self) -> LostPersonCategory:
+        return self.state.category
+
+    @property
+    def injury(self) -> InjurySeverity:
+        return self.state.injury
+
+    @injury.setter
+    def injury(self, value: InjurySeverity) -> None:
+        self.state.injury = value
+        if value == InjurySeverity.SEVERE:
+            self.state.is_mobile = False
+            self.state.behavior_state = RescueeBehaviorState.IMMOBILIZED
+
+    @property
+    def near_water(self) -> bool:
+        return self.state.near_water
+
+    @near_water.setter
+    def near_water(self, value: bool) -> None:
+        self.state.near_water = bool(value)
+
+    @property
+    def has_flashlight(self) -> bool:
+        return self.state.has_flashlight
+
+    @property
     def path_history(self) -> List[Union[int, str]]:
         return self.state.path_history
 
@@ -147,3 +186,29 @@ class LostPerson:
         """Proces SimPy równoległego błądzenia zaginionego podczas trwania akcji."""
         service = self._get_service(graph=graph, routing_service=routing_service)
         return (yield from service.wander_process(env, self.state, weather=weather, rng=rng))
+
+    def resolve_final_location(
+        self,
+        time_until_patrol_min: Optional[float] = None,
+        weather: Optional[WeatherConditions] = None,
+        rng: Optional[np.random.Generator] = None,
+    ) -> Optional[RescueeState]:
+        """
+        Wyznaczenie końcowego położenia i stanu osoby na moment wyruszenia patrolu
+        (`time_until_patrol_min`) poprzez wstrzyknięty AbstractLostPersonSimulator.
+        """
+        if self.lpb_simulator is None:
+            return None
+        delay = self.lost_delay_min if time_until_patrol_min is None else float(time_until_patrol_min)
+        result_state = self.lpb_simulator.predict_final_location(
+            starting_node=self.lkp_node,
+            time_until_patrol_min=delay,
+            initial_energy=self.state.initial_energy,
+            category=self.category,
+            weather=weather,
+            has_flashlight=self.has_flashlight,
+            rng=rng,
+        )
+        if result_state is not None:
+            self.state = result_state
+        return result_state
