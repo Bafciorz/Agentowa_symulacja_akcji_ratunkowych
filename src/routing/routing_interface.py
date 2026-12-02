@@ -16,21 +16,12 @@ class AbstractRoutingService(ABC):
         self,
         u: Union[int, str],
         v: Union[int, str],
-        on_path: bool = True,
-        eta_roughness: float = 1.0,
         weather: Optional[WeatherConditions] = None,
         speed_factor: float = 1.0,
-        c: float = 1.15,
-        theta_0: float = -2.6,
-        w: float = 14.5,
-        d: float = 0.22,
-        e: float = -0.0018,
-        off_path_factor: float = 0.67,
-        steep_slope_factor: float = 1.0,
         **kwargs
     ) -> float:
         """
-        Zwraca fizyczny czas pokonania odcinka (krawędzi) między dwoma sąsiednimi węzłami u -> v w minutach.
+        Zwraca czas pokonania krawędzi u -> v [min] dla zadanej pogody i speed_factor.
         """
         pass
 

@@ -112,7 +112,7 @@ def export_3d_interactive_html(
     seen_undirected_edges = set()
 
     for u, v, d in graph.edges(data=True):
-        is_trail = d.get("is_trail", False)
+        is_trail = d.get("on_path", d.get("is_trail", False))
         if isinstance(is_trail, str):
             is_trail = is_trail.lower() in ["true", "1"]
         if is_trail:
@@ -134,7 +134,7 @@ def export_3d_interactive_html(
     trail_node_vertices = []
     trail_nodes_count = 0
     for node_id, d in nodes:
-        is_trail = d.get("is_trail", False)
+        is_trail = d.get("on_path", d.get("is_trail", False))
         if isinstance(is_trail, str):
             is_trail = is_trail.lower() in ["true", "1"]
         if is_trail:

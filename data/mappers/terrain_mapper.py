@@ -32,8 +32,8 @@ class TerrainGraphMapper:
         * slope_degrees: kąt nachylenia stoku (-90° do +90°)
         * slope_ratio: tangens kąta stoku (dz / d2d)
         * grade_pct: nachylenie wyrażone w procentach [%]
-        * is_trail: flaga oznaczająca przynależność do korytarza szlaku turystycznego
-        * surface_friction: współczynnik oporu podłoża (1.0 szlak, 4.0 bezdroża)
+        * on_path: flaga oznaczająca przynależność do korytarza szlaku turystycznego
+        * eta_roughness: współczynnik szorstkości/oporu podłoża (1.0 szlak, >= 1.0 bezdroża)
         * speed_kmh: wypadkowa prędkość marszu ratownika wg funkcji Toblera
         * travel_time_min: czas pokonania krawędzi w minutach
         * weight: waga krawędzi do algorytmów trasowania (równa travel_time_min)
@@ -141,7 +141,7 @@ class TerrainGraphMapper:
                 y_metric=y_m,
                 grid_i=int(pt["grid_i"]),
                 grid_j=int(pt["grid_j"]),
-                is_trail=False
+                on_path=False
             )
 
         # 8 kierunków sąsiedztwa w regularnej siatce
@@ -190,8 +190,8 @@ class TerrainGraphMapper:
                         slope_degrees=round(slope_degrees, 2),
                         slope_ratio=round(slope_ratio, 4),
                         grade_pct=round(grade_pct, 2),
-                        is_trail=False,
-                        surface_friction=float(friction),
+                        on_path=False,
+                        eta_roughness=round(max(1.0, 0.67 * float(friction)), 4),
                         speed_kmh=round(speed_kmh, 2),
                         travel_time_min=round(travel_time_min, 4),
                         weight=round(travel_time_min, 4)
@@ -222,9 +222,9 @@ class TerrainGraphMapper:
                     for a, b in [(u_node_id, v_node_id), (v_node_id, u_node_id)]:
                         if G.has_edge(a, b):
                             e = G[a][b]
-                            if not e.get("is_trail", False):
-                                e["is_trail"] = True
-                                e["surface_friction"] = float(trail_friction)
+                            if not e.get("on_path", False):
+                                e["on_path"] = True
+                                e["eta_roughness"] = max(1.0, float(trail_friction))
                                 slope_ratio = e["slope_ratio"]
                                 v_tobler = 6.0 * math.exp(-3.5 * abs(slope_ratio + 0.05))
                                 v_tobler = max(0.1, v_tobler)
@@ -238,8 +238,8 @@ class TerrainGraphMapper:
                                 trail_edges_count += 1
                                 trail_node_ids.add(a)
                                 trail_node_ids.add(b)
-                                G.nodes[a]["is_trail"] = True
-                                G.nodes[b]["is_trail"] = True
+                                G.nodes[a]["on_path"] = True
+                                G.nodes[b]["on_path"] = True
 
                 for geom_obj in gdf.geometry:
                     if geom_obj is None or geom_obj.is_empty:
@@ -334,10 +334,11 @@ class TerrainGraphMapper:
                 data["grid_i"] = int(data["grid_i"])
             if "grid_j" in data:
                 data["grid_j"] = int(data["grid_j"])
-            if "is_trail" in data:
-                data["is_trail"] = str(data["is_trail"]).lower() in ["true", "1"]
+            raw_on_path = data.get("on_path", data.get("is_trail", False))
+            if isinstance(raw_on_path, str):
+                data["on_path"] = raw_on_path.lower() in ["true", "1"]
             else:
-                data["is_trail"] = False
+                data["on_path"] = bool(raw_on_path)
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
@@ -346,11 +347,20 @@ class TerrainGraphMapper:
             data["slope_degrees"] = float(data.get("slope_degrees", 0.0))
             data["slope_ratio"] = float(data.get("slope_ratio", 0.0))
             data["grade_pct"] = float(data.get("grade_pct", 0.0))
-            if "is_trail" in data:
-                data["is_trail"] = str(data["is_trail"]).lower() in ["true", "1"]
+            raw_edge_on_path = data.get("on_path", data.get("is_trail", False))
+            if isinstance(raw_edge_on_path, str):
+                data["on_path"] = raw_edge_on_path.lower() in ["true", "1"]
             else:
-                data["is_trail"] = False
-            data["surface_friction"] = float(data.get("surface_friction", 1.0))
+                data["on_path"] = bool(raw_edge_on_path)
+            if "eta_roughness" in data:
+                data["eta_roughness"] = max(1.0, float(data["eta_roughness"]))
+            elif "surface_friction" in data:
+                friction = max(1.0, float(data["surface_friction"]))
+                data["eta_roughness"] = 1.0 if data["on_path"] else max(1.0, 0.67 * friction)
+            else:
+                data["eta_roughness"] = 1.0
+            if "edge_time_constant_min" in data:
+                data["edge_time_constant_min"] = float(data["edge_time_constant_min"])
             data["speed_kmh"] = float(data.get("speed_kmh", 4.0))
             data["travel_time_min"] = float(data.get("travel_time_min", 0.0))
             data["weight"] = float(data.get("weight", data["travel_time_min"]))
@@ -361,7 +371,7 @@ class TerrainGraphMapper:
             except (ValueError, TypeError):
                 pass
 
-        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("is_trail"))
-        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("is_trail"))
+        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("on_path"))
+        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("on_path"))
         print(f"[*] Wczytano graf: {G.number_of_nodes():,} węzłów (szlaki: {trail_nodes:,}), {G.number_of_edges():,} krawędzi (szlaki: {trail_edges:,}) z: {in_file}")
         return G
