@@ -30,7 +30,7 @@ def get_graph_step_meters(graph: nx.DiGraph) -> float:
         for _, _, d in graph.edges(data=True)
         if d.get("distance_2d", 0) > 0
         and d.get("edge_type", "terrain") == "terrain"
-        and not d.get("is_trail", False)
+        and not d.get("on_path", d.get("is_trail", False))
     ]
     if terrain_edge_dists:
         return float(min(terrain_edge_dists))
@@ -74,7 +74,7 @@ def export_3d_interactive_html(
 
     trail_nodes = [
         (nid, d) for nid, d in nodes
-        if _is_truthy(d.get("is_trail", False)) or d.get("node_type") == "trail"
+        if _is_truthy(d.get("on_path", d.get("is_trail", False))) or d.get("node_type") == "trail"
     ]
 
     all_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in nodes], dtype=np.float64)
@@ -180,7 +180,7 @@ def export_3d_interactive_html(
 
     for u, v, d in graph.edges(data=True):
         edge_type = d.get("edge_type")
-        is_trail = _is_truthy(d.get("is_trail", False))
+        is_trail = _is_truthy(d.get("on_path", d.get("is_trail", False)))
         if edge_type == "trail" or (edge_type is None and is_trail):
             edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_trail_edges:

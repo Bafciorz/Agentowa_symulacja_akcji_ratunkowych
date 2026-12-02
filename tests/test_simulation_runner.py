@@ -164,3 +164,19 @@ def test_allocation_comparison_sensitivity():
 
     assert res_good.mean_response_time < res_poor.mean_response_time
     assert res_good.compute_fitness() < res_poor.compute_fitness()
+
+
+def test_zero_staffing_penalizes_censored_response_times():
+    """
+    Weryfikacja braku przekłamania średniej przy nieobsłużonych wezwaniach (cenzurowanie prawostronne):
+    gdy obsada wynosi 0 ratowników, średni czas dotarcia i P95 muszą odzwierciedlać pełną karę oczekiwania.
+    """
+    incidents = BenchmarkDataset.generate(num_incidents=5, seed=19, peak_mean=15.0)
+    empty_alloc = {"Schronisko_Turbacz": 0}
+    res_empty = run_simulation_evaluation(allocation=empty_alloc, benchmark_incidents=incidents)
+
+    assert res_empty.resolved_count == 0
+    assert res_empty.unresolved_count == 5
+    assert len(res_empty.response_times) == 0
+    assert res_empty.mean_response_time >= 240.0
+    assert res_empty.p95_response_time >= 240.0

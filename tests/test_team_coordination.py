@@ -113,3 +113,78 @@ def test_multi_rescuer_preemption_triage():
     assert r1.current_incident == inc_crit
     assert len(dispatcher.pending_incidents) == 1
     assert inc_low in dispatcher.pending_incidents
+
+    # Brak teleportacji: trasa 0 -> 3 przy 3.0 min/krawędź musi zająć dokładnie 9.0 min (nie 7.0 min!)
+    env.run(until=8.9)
+    assert r1.state == RescuerState.EN_ROUTE
+    env.run(until=9.1)
+    assert r1.current_node == 3
+    assert r1.state == RescuerState.ON_SCENE
+
+
+def test_mid_edge_interrupt_turnaround_exact_kinematics():
+    """
+    Weryfikacja zawracania z połowy krawędzi bez teleportacji:
+    - Ratownik idzie z bazy 0 do węzła 5 (3.0 min na krawędź).
+    - W t=4.0 min (przeszedł węzeł 1 i 1.0 min w stronę węzła 2) dostaje CRITICAL w węźle 0!
+    - Zawrót do węzła 1 (1.0 min) + powrót 1 -> 0 (3.0 min) = dotarcie w t=8.0 min.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+
+    r1 = Rescuer(env, "GOPR_Turn", base_node=0, routing_service=routing)
+    dispatcher = Dispatcher(env, [r1], routing_service=routing)
+
+    inc_far = Incident("W_Daleko", target_node=5, priority=Priority.LOW, rescue_duration=10.0)
+    inc_base = Incident("W_Baza_NZK", target_node=0, priority=Priority.CRITICAL, rescue_duration=15.0)
+
+    def scenario():
+        dispatcher.handle_incident(inc_far)
+        yield env.timeout(4.0)
+        dispatcher.handle_incident(inc_base)
+
+    env.process(scenario())
+
+    env.run(until=7.9)
+    assert r1.state == RescuerState.EN_ROUTE
+    env.run(until=8.1)
+    assert r1.current_node == 0
+    assert r1.state == RescuerState.ON_SCENE
+
+
+def test_preemption_multiple_rescuers_and_closest_eta_selection():
+    """
+    Weryfikacja:
+    1. Wypadek HIGH wymagający 2 ratowników wywłaszcza OBU potrzebnych ratowników z zadań LOW.
+    2. Gdy dostępnych do wywłaszczenia jest 3 ratowników na zadaniach LOW, dyspozytor wybiera
+       tych o najkrótszym ETA do nowego wypadku.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+
+    r_far = Rescuer(env, "GOPR_Daleki", base_node=0, routing_service=routing)
+    r_mid = Rescuer(env, "GOPR_Bliski_1", base_node=8, routing_service=routing)
+    r_near = Rescuer(env, "GOPR_Bliski_2", base_node=9, routing_service=routing)
+    dispatcher = Dispatcher(env, [r_far, r_mid, r_near], routing_service=routing)
+
+    inc_low_1 = Incident("W_Low_1", target_node=2, priority=Priority.LOW, rescue_duration=20.0)
+    inc_low_2 = Incident("W_Low_2", target_node=6, priority=Priority.LOW, rescue_duration=20.0)
+    inc_low_3 = Incident("W_Low_3", target_node=7, priority=Priority.LOW, rescue_duration=20.0)
+    inc_high_stretcher = Incident(
+        "W_Nosze_10", target_node=10, priority=Priority.HIGH, required_rescuers=2, rescue_duration=25.0
+    )
+
+    def scenario():
+        dispatcher.handle_incident(inc_low_1)
+        dispatcher.handle_incident(inc_low_2)
+        dispatcher.handle_incident(inc_low_3)
+        yield env.timeout(1.0)
+        dispatcher.handle_incident(inc_high_stretcher)
+
+    env.process(scenario())
+    env.run(until=1.5)
+
+    # Wypadek noszowy na węźle 10 powinien od razu wywłaszczyć 2 najbliższych ratowników (Bliski_1 i Bliski_2)
+    assert len(inc_high_stretcher.assigned_rescuers) == 2
+    assert set(inc_high_stretcher.assigned_rescuers) == {"GOPR_Bliski_1", "GOPR_Bliski_2"}
+    assert r_far.current_incident == inc_low_1

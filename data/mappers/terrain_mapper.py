@@ -33,10 +33,10 @@ class TerrainGraphMapper:
     - Budowę dwuwarstwowego, zintegrowanego grafu przestrzennego:
         1. Regularna siatka terenu (8-kierunkowe sąsiedztwo, node_type="terrain").
         2. Węzły szlaków turystycznych dodawane w ich oryginalnych współrzędnych
-           (node_type="trail", is_trail=True) z rzędnymi z modelu DEM (interpolacja dwuliniowa).
-        3. Krawędzie szlakowe (edge_type="trail", is_trail=True, opór=1.0) łączące
+           (node_type="trail", on_path=True) z rzędnymi z modelu DEM (interpolacja dwuliniowa).
+        3. Krawędzie szlakowe (edge_type="trail", on_path=True, opór=1.0) łączące
            kolejne punkty wzdłuż przebiegu szlaku.
-        4. Krawędzie łącznikowe (edge_type="connector", is_trail=False, opór pozaszlakowy)
+        4. Krawędzie łącznikowe (edge_type="connector", on_path=False, opór pozaszlakowy)
            łączące każdy punkt szlaku z k najbliższymi węzłami siatki terenu.
     - Obliczanie parametrów fizycznych krawędzi:
         * distance_2d: rzut poziomy w metrach
@@ -45,9 +45,9 @@ class TerrainGraphMapper:
         * slope_degrees: kąt nachylenia stoku (-90° do +90°)
         * slope_ratio: tangens kąta stoku (dz / d2d)
         * grade_pct: nachylenie wyrażone w procentach [%]
-        * is_trail: flaga oznaczająca krawędź szlaku turystycznego
+        * on_path: flaga oznaczająca krawędź szlaku turystycznego
         * edge_type: typ krawędzi ("terrain", "trail", "connector")
-        * surface_friction: współczynnik oporu podłoża (1.0 szlak, 4.0 bezdroża)
+        * eta_roughness: współczynnik szorstkości/oporu podłoża (1.0 szlak, >= 1.0 bezdroża)
         * speed_kmh: wypadkowa prędkość marszu ratownika wg funkcji Toblera
         * travel_time_min: czas pokonania krawędzi w minutach
         * weight: waga krawędzi do algorytmów trasowania (równa travel_time_min)
@@ -108,7 +108,7 @@ class TerrainGraphMapper:
     def _compute_edge_attributes(
         u_node: Dict[str, Any],
         v_node: Dict[str, Any],
-        is_trail: bool,
+        on_path: bool,
         friction: float,
         edge_type: str
     ) -> Dict[str, Any]:
@@ -140,6 +140,12 @@ class TerrainGraphMapper:
         else:
             travel_time_min = dist_3d / speed_m_per_min if speed_m_per_min > 0 else 999.0
 
+        eta_roughness = (
+            round(max(1.0, float(friction)), 4)
+            if on_path
+            else round(max(1.0, 0.67 * float(friction)), 4)
+        )
+
         return {
             "distance_2d": round(dist_2d, 2),
             "distance_3d": round(dist_3d, 2),
@@ -147,9 +153,9 @@ class TerrainGraphMapper:
             "slope_degrees": round(slope_degrees, 2),
             "slope_ratio": round(slope_ratio, 4),
             "grade_pct": round(grade_pct, 2),
-            "is_trail": bool(is_trail),
+            "on_path": bool(on_path),
             "edge_type": str(edge_type),
-            "surface_friction": float(friction),
+            "eta_roughness": eta_roughness,
             "speed_kmh": round(speed_kmh, 2),
             "travel_time_min": round(travel_time_min, 4),
             "weight": round(travel_time_min, 4),
@@ -323,9 +329,9 @@ class TerrainGraphMapper:
         """
         Buduje dwuwarstwowy skierowany graf topograficzny:
         1. Regularna siatka terenu (8-kierunkowe sąsiedztwo, node_type="terrain", edge_type="terrain").
-        2. Punkty szlaków turystycznych dodawane na ich oryginalnej pozycji (node_type="trail", is_trail=True),
-           połączone ze sobą wzdłuż przebiegu szlaku (edge_type="trail", is_trail=True, opór=trail_friction)
-           oraz z k najbliższymi węzłami siatki terenu (edge_type="connector", is_trail=False, opór=off_trail_friction).
+        2. Punkty szlaków turystycznych dodawane na ich oryginalnej pozycji (node_type="trail", on_path=True),
+           połączone ze sobą wzdłuż przebiegu szlaku (edge_type="trail", on_path=True, opór=trail_friction)
+           oraz z k najbliższymi węzłami siatki terenu (edge_type="connector", on_path=False, opór=off_trail_friction).
         """
         print(f"[*] Budowa grafu topograficznego dla {len(grid_points):,} punktów siatki terenu...")
         G = nx.DiGraph()
@@ -372,7 +378,7 @@ class TerrainGraphMapper:
                 y_metric=y_m,
                 grid_i=int(pt["grid_i"]),
                 grid_j=int(pt["grid_j"]),
-                is_trail=False,
+                on_path=False,
                 node_type="terrain"
             )
 
@@ -395,7 +401,7 @@ class TerrainGraphMapper:
                     edge_attrs = self._compute_edge_attributes(
                         u_node=u_node,
                         v_node=v_node,
-                        is_trail=False,
+                        on_path=False,
                         friction=off_trail_friction,
                         edge_type="terrain"
                     )
@@ -528,7 +534,7 @@ class TerrainGraphMapper:
                                 y_metric=round(float(y_m), 2),
                                 grid_i=-1,
                                 grid_j=-1,
-                                is_trail=True,
+                                on_path=True,
                                 node_type="trail"
                             )
 
@@ -539,13 +545,13 @@ class TerrainGraphMapper:
                             G.add_edge(
                                 u_tid, v_tid,
                                 **self._compute_edge_attributes(
-                                    u_node, v_node, is_trail=True, friction=trail_friction, edge_type="trail"
+                                    u_node, v_node, on_path=True, friction=trail_friction, edge_type="trail"
                                 )
                             )
                             G.add_edge(
                                 v_tid, u_tid,
                                 **self._compute_edge_attributes(
-                                    v_node, u_node, is_trail=True, friction=trail_friction, edge_type="trail"
+                                    v_node, u_node, on_path=True, friction=trail_friction, edge_type="trail"
                                 )
                             )
                             trail_edges_count += 2
@@ -570,13 +576,13 @@ class TerrainGraphMapper:
                                 G.add_edge(
                                     tid, g_nid,
                                     **self._compute_edge_attributes(
-                                        t_node, g_node, is_trail=False, friction=off_trail_friction, edge_type="connector"
+                                        t_node, g_node, on_path=False, friction=off_trail_friction, edge_type="connector"
                                     )
                                 )
                                 G.add_edge(
                                     g_nid, tid,
                                     **self._compute_edge_attributes(
-                                        g_node, t_node, is_trail=False, friction=off_trail_friction, edge_type="connector"
+                                        g_node, t_node, on_path=False, friction=off_trail_friction, edge_type="connector"
                                     )
                                 )
                                 connector_edges_count += 2
@@ -632,12 +638,13 @@ class TerrainGraphMapper:
                 data["grid_i"] = int(data["grid_i"])
             if "grid_j" in data:
                 data["grid_j"] = int(data["grid_j"])
-            if "is_trail" in data:
-                data["is_trail"] = str(data["is_trail"]).lower() in ["true", "1"]
+            raw_on_path = data.get("on_path", data.get("is_trail", False))
+            if isinstance(raw_on_path, str):
+                data["on_path"] = raw_on_path.lower() in ["true", "1"]
             else:
-                data["is_trail"] = False
+                data["on_path"] = bool(raw_on_path)
             if "node_type" not in data:
-                data["node_type"] = "trail" if data["is_trail"] else "terrain"
+                data["node_type"] = "trail" if data["on_path"] else "terrain"
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
@@ -646,13 +653,22 @@ class TerrainGraphMapper:
             data["slope_degrees"] = float(data.get("slope_degrees", 0.0))
             data["slope_ratio"] = float(data.get("slope_ratio", 0.0))
             data["grade_pct"] = float(data.get("grade_pct", 0.0))
-            if "is_trail" in data:
-                data["is_trail"] = str(data["is_trail"]).lower() in ["true", "1"]
+            raw_edge_on_path = data.get("on_path", data.get("is_trail", False))
+            if isinstance(raw_edge_on_path, str):
+                data["on_path"] = raw_edge_on_path.lower() in ["true", "1"]
             else:
-                data["is_trail"] = False
+                data["on_path"] = bool(raw_edge_on_path)
             if "edge_type" not in data:
-                data["edge_type"] = "trail" if data["is_trail"] else "terrain"
-            data["surface_friction"] = float(data.get("surface_friction", 1.0))
+                data["edge_type"] = "trail" if data["on_path"] else "terrain"
+            if "eta_roughness" in data:
+                data["eta_roughness"] = max(1.0, float(data["eta_roughness"]))
+            elif "surface_friction" in data:
+                friction = max(1.0, float(data["surface_friction"]))
+                data["eta_roughness"] = 1.0 if data["on_path"] else max(1.0, 0.67 * friction)
+            else:
+                data["eta_roughness"] = 1.0
+            if "edge_time_constant_min" in data:
+                data["edge_time_constant_min"] = float(data["edge_time_constant_min"])
             data["speed_kmh"] = float(data.get("speed_kmh", 4.0))
             data["travel_time_min"] = float(data.get("travel_time_min", 0.0))
             data["weight"] = float(data.get("weight", data["travel_time_min"]))
@@ -663,8 +679,8 @@ class TerrainGraphMapper:
             except (ValueError, TypeError):
                 pass
 
-        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("is_trail"))
-        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "trail" or d.get("is_trail"))
+        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("on_path"))
+        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "trail" or d.get("on_path"))
         connector_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "connector")
         print(
             f"[*] Wczytano graf: {G.number_of_nodes():,} węzłów (szlaki: {trail_nodes:,}), "

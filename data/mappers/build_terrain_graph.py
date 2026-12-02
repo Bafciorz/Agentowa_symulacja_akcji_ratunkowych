@@ -140,9 +140,9 @@ def main():
     slopes = [d["slope_degrees"] for _, _, d in edges]
     dists_3d = [d["distance_3d"] for _, _, d in edges]
     terrain_nodes = sum(1 for _, d in nodes if d.get("node_type", "terrain") != "trail")
-    trail_nodes = sum(1 for _, d in nodes if d.get("is_trail"))
+    trail_nodes = sum(1 for _, d in nodes if d.get("on_path"))
     terrain_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "terrain")
-    trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail" or d.get("is_trail"))
+    trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail" or d.get("on_path"))
     connector_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "connector")
     travel_times = [d.get("travel_time_min", 0.0) for _, _, d in edges]
 
