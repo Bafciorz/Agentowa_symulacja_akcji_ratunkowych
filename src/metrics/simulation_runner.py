@@ -188,7 +188,8 @@ class BenchmarkDataset:
                 rescue_duration=inc.rescue_duration,
                 created_at=inc.created_at,
                 incident_type=inc.incident_type,
-                description=inc.description
+                description=inc.description,
+                report_delay_min=inc.report_delay_min,
             )
             for inc in self.incidents
         ]
@@ -240,6 +241,7 @@ class SimulationResults:
     median_response_time: float = 0.0
     p95_response_time: float = 0.0
     p95_critical_response_time: float = 0.0
+    total_fixed_cost: float = 0.0
 
     def compute_fitness(self, w_critical: float = 1.5, budget_penalty: float = 0.0) -> float:
         """
@@ -273,6 +275,7 @@ class SimulationResults:
             "median_response_time_min": self.median_response_time,
             "p95_response_time_min": self.p95_response_time,
             "p95_critical_response_time_min": self.p95_critical_response_time,
+            "total_fixed_cost": self.total_fixed_cost,
             "fitness_score_J": self.compute_fitness()
         }
 
@@ -280,6 +283,91 @@ class SimulationResults:
 # ==============================================================================
 # GŁÓWNY SILNIK SYMULACJI (EVALUATION RUNNER DLA OPTYMALIZATORA)
 # ==============================================================================
+
+def _spawn_rescuers_for_rescue_base(
+    orig_base: RescueBase,
+    allocation_key: str,
+    env: simpy.Environment,
+    routing: AbstractRoutingService,
+    rescuers: List[Rescuer],
+    normalized_allocation: Dict[str, BaseStaffing],
+    rescuer_counter: int,
+    standard_speed_factor: float,
+    quad_speed_factor: float,
+) -> tuple[int, float]:
+    """
+    Przypina obiekt RescueBase do aktualnego grafu (jeśli node_id brakuje lub pochodzi z innego grafu),
+    inicjalizuje garaż/magazyn sprzętu w SimPy i powołuje ratowników tej stacji.
+    Zwraca (nowy_rescuer_counter, fixed_cost_bazy).
+    """
+    base_obj = replace(orig_base)
+    graph = getattr(routing, "graph", None)
+    if graph is not None:
+        if base_obj.node_id is None or base_obj.node_id not in graph:
+            base_obj.snap_to_graph(graph)
+
+    target_base_node = base_obj.node_id if base_obj.node_id is not None else base_obj.base_id
+    if graph is not None and target_base_node not in graph:
+        return rescuer_counter, 0.0
+
+    base_obj.reset_runtime_resources(env)
+    normalized_allocation[allocation_key] = BaseStaffing(
+        professionals=base_obj.professionals,
+        volunteers=base_obj.volunteers,
+        quads=base_obj.quads,
+    )
+
+    label = str(allocation_key)[:6]
+    for _ in range(base_obj.professionals):
+        rescuers.append(
+            Rescuer(
+                env=env,
+                agent_id=f"GOPR_Zawodowy_{label}_{rescuer_counter}",
+                base_node=target_base_node,
+                routing_service=routing,
+                speed_factor=standard_speed_factor,
+                is_volunteer=False,
+                base=base_obj,
+                quad_speed_factor=quad_speed_factor,
+            )
+        )
+        rescuer_counter += 1
+
+    for _ in range(base_obj.volunteers):
+        rescuers.append(
+            Rescuer(
+                env=env,
+                agent_id=f"GOPR_Ochotnik_{label}_{rescuer_counter}",
+                base_node=target_base_node,
+                routing_service=routing,
+                speed_factor=1.05,
+                is_volunteer=True,
+                base=base_obj,
+                quad_speed_factor=quad_speed_factor,
+            )
+        )
+        rescuer_counter += 1
+
+    # Jeśli w bazie przydzielono quada bez dodatkowej obsady pieszej -> dedykowany patrol quadowy
+    if base_obj.total_staff == 0 and base_obj.quads > 0:
+        for _ in range(base_obj.quads):
+            rescuers.append(
+                Rescuer(
+                    env=env,
+                    agent_id=f"GOPR_Quad_{label}_{rescuer_counter}",
+                    base_node=target_base_node,
+                    routing_service=routing,
+                    speed_factor=quad_speed_factor,
+                    is_volunteer=False,
+                    base=base_obj,
+                    quad_speed_factor=quad_speed_factor,
+                )
+            )
+            rescuer_counter += 1
+
+    active_cost = float(base_obj.fixed_cost) if base_obj.is_active else 0.0
+    return rescuer_counter, active_cost
+
 
 def run_simulation_evaluation(
     allocation: Union[Sequence[RescueBase], Dict[str, Union[RescueBase, BaseStaffing, int, Dict[str, int]]]],
@@ -311,7 +399,8 @@ def run_simulation_evaluation(
                 rescue_duration=orig.rescue_duration,
                 created_at=orig.created_at,
                 incident_type=orig.incident_type,
-                description=orig.description
+                description=orig.description,
+                report_delay_min=orig.report_delay_min,
             )
             for orig in benchmark_incidents
         ]
@@ -327,126 +416,38 @@ def run_simulation_evaluation(
     # 3. Elastyczne powoływanie ratowników (obsługa listy RescueBase oraz słownika BaseStaffing)
     rescuers: List[Rescuer] = []
     rescuer_counter = 1
+    total_fixed_cost = 0.0
     normalized_allocation: Dict[str, BaseStaffing] = {}
 
     if isinstance(allocation, Sequence) and not isinstance(allocation, (str, bytes)):
         for orig_base in allocation:
-            base_obj = replace(orig_base)
-            if base_obj.node_id is None and hasattr(routing, "graph") and routing.graph is not None:
-                base_obj.snap_to_graph(routing.graph)
-            target_base_node = base_obj.node_id if base_obj.node_id is not None else base_obj.base_id
-            if hasattr(routing, "graph") and routing.graph is not None and target_base_node not in routing.graph:
-                continue
-
-            base_obj.reset_runtime_resources(env)
-            normalized_allocation[base_obj.base_id] = BaseStaffing(
-                professionals=base_obj.professionals,
-                volunteers=base_obj.volunteers,
-                quads=base_obj.quads,
+            rescuer_counter, base_cost = _spawn_rescuers_for_rescue_base(
+                orig_base=orig_base,
+                allocation_key=orig_base.base_id,
+                env=env,
+                routing=routing,
+                rescuers=rescuers,
+                normalized_allocation=normalized_allocation,
+                rescuer_counter=rescuer_counter,
+                standard_speed_factor=standard_speed_factor,
+                quad_speed_factor=quad_speed_factor,
             )
-
-            for _ in range(base_obj.professionals):
-                rescuers.append(
-                    Rescuer(
-                        env=env,
-                        agent_id=f"GOPR_Zawodowy_{base_obj.base_id[:6]}_{rescuer_counter}",
-                        base_node=target_base_node,
-                        routing_service=routing,
-                        speed_factor=standard_speed_factor,
-                        is_volunteer=False,
-                        base=base_obj,
-                        quad_speed_factor=quad_speed_factor,
-                    )
-                )
-                rescuer_counter += 1
-
-            for _ in range(base_obj.volunteers):
-                rescuers.append(
-                    Rescuer(
-                        env=env,
-                        agent_id=f"GOPR_Ochotnik_{base_obj.base_id[:6]}_{rescuer_counter}",
-                        base_node=target_base_node,
-                        routing_service=routing,
-                        speed_factor=1.05,
-                        is_volunteer=True,
-                        base=base_obj,
-                        quad_speed_factor=quad_speed_factor,
-                    )
-                )
-                rescuer_counter += 1
-
-            # Jeśli w bazie przydzielono quada bez dodatkowej obsady pieszej -> dedykowany patrol quadowy
-            if base_obj.total_staff == 0 and base_obj.quads > 0:
-                for _ in range(base_obj.quads):
-                    rescuers.append(
-                        Rescuer(
-                            env=env,
-                            agent_id=f"GOPR_Quad_{base_obj.base_id[:6]}_{rescuer_counter}",
-                            base_node=target_base_node,
-                            routing_service=routing,
-                            speed_factor=quad_speed_factor,
-                            is_volunteer=False,
-                            base=base_obj,
-                            quad_speed_factor=quad_speed_factor,
-                        )
-                    )
-                    rescuer_counter += 1
+            total_fixed_cost += base_cost
     else:
         for base_node, spec_raw in allocation.items():
             if isinstance(spec_raw, RescueBase):
-                base_copy = replace(spec_raw)
-                if base_copy.node_id is None and hasattr(routing, "graph") and routing.graph is not None:
-                    base_copy.snap_to_graph(routing.graph)
-                resolved_node = base_copy.node_id or base_node
-                base_copy.reset_runtime_resources(env)
-                normalized_allocation[base_node] = BaseStaffing(
-                    professionals=base_copy.professionals,
-                    volunteers=base_copy.volunteers,
-                    quads=base_copy.quads,
+                rescuer_counter, base_cost = _spawn_rescuers_for_rescue_base(
+                    orig_base=spec_raw,
+                    allocation_key=str(base_node),
+                    env=env,
+                    routing=routing,
+                    rescuers=rescuers,
+                    normalized_allocation=normalized_allocation,
+                    rescuer_counter=rescuer_counter,
+                    standard_speed_factor=standard_speed_factor,
+                    quad_speed_factor=quad_speed_factor,
                 )
-                for _ in range(base_copy.professionals):
-                    rescuers.append(
-                        Rescuer(
-                            env=env,
-                            agent_id=f"GOPR_Zawodowy_{str(base_node)[:6]}_{rescuer_counter}",
-                            base_node=resolved_node,
-                            routing_service=routing,
-                            speed_factor=standard_speed_factor,
-                            is_volunteer=False,
-                            base=base_copy,
-                            quad_speed_factor=quad_speed_factor,
-                        )
-                    )
-                    rescuer_counter += 1
-                for _ in range(base_copy.volunteers):
-                    rescuers.append(
-                        Rescuer(
-                            env=env,
-                            agent_id=f"GOPR_Ochotnik_{str(base_node)[:6]}_{rescuer_counter}",
-                            base_node=resolved_node,
-                            routing_service=routing,
-                            speed_factor=1.05,
-                            is_volunteer=True,
-                            base=base_copy,
-                            quad_speed_factor=quad_speed_factor,
-                        )
-                    )
-                    rescuer_counter += 1
-                if base_copy.total_staff == 0 and base_copy.quads > 0:
-                    for _ in range(base_copy.quads):
-                        rescuers.append(
-                            Rescuer(
-                                env=env,
-                                agent_id=f"GOPR_Quad_{str(base_node)[:6]}_{rescuer_counter}",
-                                base_node=resolved_node,
-                                routing_service=routing,
-                                speed_factor=quad_speed_factor,
-                                is_volunteer=False,
-                                base=base_copy,
-                                quad_speed_factor=quad_speed_factor,
-                            )
-                        )
-                        rescuer_counter += 1
+                total_fixed_cost += base_cost
                 continue
 
             if base_node not in GORCE_TRAIL_NODES and (hasattr(routing, "graph") and base_node not in routing.graph):
@@ -547,5 +548,6 @@ def run_simulation_evaluation(
         mean_response_time=round(mean_resp, 2),
         median_response_time=round(median_resp, 2),
         p95_response_time=round(p95_resp, 2),
-        p95_critical_response_time=round(p95_crit, 2)
+        p95_critical_response_time=round(p95_crit, 2),
+        total_fixed_cost=round(total_fixed_cost, 2),
     )

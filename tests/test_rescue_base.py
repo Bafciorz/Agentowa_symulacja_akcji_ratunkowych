@@ -13,7 +13,7 @@ from src.core import (
     wgs84_to_epsg2180,
 )
 from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation
-from src.routing import MockRoutingService, build_gorce_trails_graph
+from src.routing import GorceTrailRoutingService, MockRoutingService, build_gorce_trails_graph
 
 
 def test_default_candidate_bases_catalog_and_subset_selection():
@@ -196,3 +196,126 @@ def test_simulation_runner_with_selected_candidate_bases():
         "Przelecz_Knurowska",
         "Kowaniec_NowyTarg",
     }
+    expected_fixed_cost = sum(b.fixed_cost for b in selected_bases if b.is_active)
+    assert results.total_fixed_cost == pytest.approx(expected_fixed_cost)
+
+
+def test_stretcher_and_aed_checkout_and_return_in_simpy():
+    """
+    Weryfikacja pobierania i zwrotu noszy alpejskich (HIGH / 2 ratowników) oraz defibrylatora AED (CRITICAL):
+    - Dla wypadku HIGH zespół 2 ratowników z tej samej bazy pobiera 1 komplet noszy i oddaje po powrocie.
+    - Dla wypadku CRITICAL ratownik pobiera 1 defibrylator AED i oddaje po powrocie do bazy.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+
+    base = RescueBase(
+        base_id="Turbacz_Test",
+        name="Turbacz Test",
+        lat=49.5428,
+        lon=20.1116,
+        node_id=0,
+        professionals=3,
+        quads=0,
+        stretchers=2,
+        aed_units=1,
+    )
+    assert base.aed == 1
+    base.reset_runtime_resources(env)
+
+    r1 = Rescuer(env, "GOPR_1", routing_service=routing, speed_factor=1.0, base=base)
+    r2 = Rescuer(env, "GOPR_2", routing_service=routing, speed_factor=1.0, base=base)
+    r3 = Rescuer(env, "GOPR_3", routing_service=routing, speed_factor=1.0, base=base)
+    dispatcher = Dispatcher(env, [r1, r2, r3], routing_service=routing)
+
+    inc_high = Incident("W_HIGH", target_node=2, priority=Priority.HIGH, required_rescuers=2, rescue_duration=6.0)
+    inc_crit = Incident("W_CRIT", target_node=2, priority=Priority.CRITICAL, required_rescuers=1, rescue_duration=4.0)
+
+    dispatcher.handle_incident(inc_high)
+    dispatcher.handle_incident(inc_crit)
+
+    # W t=1.0: zespół HIGH pobrał dokładnie 1 nosze (zostało 1), ratownik CRITICAL pobrał 1 AED (zostało 0)
+    env.run(until=1.0)
+    assert base.available_stretchers == 1
+    assert base.available_aed == 0
+    assert sum(1 for r in (r1, r2, r3) if r.has_stretcher) == 1
+    assert sum(1 for r in (r1, r2, r3) if r.has_aed) == 1
+
+    # Po zakończeniu obu akcji i powrocie do bazy cały sprzęt wraca do magazynu
+    env.run(until=25.0)
+    assert inc_high.is_resolved is True
+    assert inc_crit.is_resolved is True
+    assert base.available_stretchers == 2
+    assert base.available_aed == 1
+    assert all(not r.has_stretcher and not r.has_aed for r in (r1, r2, r3))
+
+
+def test_quad_not_checked_out_for_non_quad_accessible_destination():
+    """
+    Weryfikacja reguły z DECYZJE_ARCHITEKTONICZNE.md:
+    - Ratownik pobiera quada z garażu tylko wtedy, gdy cel jest osiągalny po krawędziach quad_accessible / on_path.
+    - Dla wypadku poza szlakiem (Dolina_Kamienicy_Wiatrolomy, on_path=False) quad pozostaje w garażu.
+    - Dla wypadku na szlaku (Hala_Dluga, on_path=True) ratownik pobiera quada.
+    """
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+
+    base = RescueBase(
+        base_id="Schronisko_Turbacz",
+        name="Schronisko PTTK Turbacz",
+        lat=49.5428,
+        lon=20.1116,
+        node_id="Schronisko_Turbacz",
+        professionals=2,
+        quads=1,
+    )
+    base.reset_runtime_resources(env)
+
+    r_offtrail = Rescuer(env, "GOPR_Offtrail", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
+    r_trail = Rescuer(env, "GOPR_Trail", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
+
+    # 1. Wypadek poza szlakiem -> quad nie może zostać pobrany
+    inc_offtrail = Incident(
+        "W_OFFTRAIL",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        priority=Priority.MEDIUM,
+        rescue_duration=5.0,
+    )
+    r_offtrail.assign_incident(inc_offtrail)
+    env.run(until=1.0)
+    assert r_offtrail.is_using_quad is False
+    assert base.available_quads == 1
+
+    # 2. Wypadek na szlaku -> drugi ratownik pobiera wolnego quada z garażu
+    inc_trail = Incident(
+        "W_TRAIL",
+        target_node="Hala_Dluga",
+        priority=Priority.MEDIUM,
+        rescue_duration=5.0,
+    )
+    r_trail.assign_incident(inc_trail)
+    env.run(until=2.0)
+    assert r_trail.is_using_quad is True
+    assert base.available_quads == 0
+
+
+def test_simulation_runner_resnaps_bases_from_foreign_graph():
+    """
+    Weryfikacja, że run_simulation_evaluation automatycznie ponownie przypina bazę RescueBase,
+    jeśli jej dotychczasowe node_id pochodziło z innego grafu (np. siatki DEM 100 m).
+    """
+    catalog = RescueBaseCatalog.load_default()
+    selected_bases = catalog.build_configuration(
+        {"Schronisko_Turbacz": {"professionals": 2, "quads": 1}},
+        max_active_bases=1,
+    )
+    # Symulujemy node_id z innego grafu (np. siatki DEM 100 m)
+    selected_bases[0].node_id = "N_999_999"
+
+    dataset = BenchmarkDataset.generate(num_incidents=3, seed=7, peak_mean=10.0)
+    results = run_simulation_evaluation(allocation=selected_bases, benchmark_incidents=dataset)
+
+    assert results.total_incidents == 3
+    assert results.resolved_count >= 1
+    assert "Schronisko_Turbacz" in results.allocation
+    assert results.total_fixed_cost == pytest.approx(selected_bases[0].fixed_cost)

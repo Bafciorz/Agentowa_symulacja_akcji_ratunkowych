@@ -27,6 +27,8 @@ class Incident:
     resolved_time: Optional[float] = None
     lost_person: Optional[Any] = None
     report_delay_min: float = 0.0
+    stretcher_holder: Optional[str] = None
+    aed_holder: Optional[str] = None
 
     arrival_events: List[simpy.Event] = field(default_factory=list)
     _rescuer_arrival_map: Dict[str, simpy.Event] = field(default_factory=dict)
