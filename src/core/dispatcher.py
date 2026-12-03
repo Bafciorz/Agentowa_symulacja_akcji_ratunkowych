@@ -35,8 +35,11 @@ class Dispatcher:
             f"[{self.env.now:.1f} min] [DYSPOZYTOR] Zgłoszenie: {incident.incident_id} w węźle {incident.target_node} "
             f"({incident.priority.name}, wymaganych: {incident.required_rescuers}).")
 
-        # 2. Szukamy dostępnych ratowników (w bazie IDLE lub powracających RETURNING)
-        available = [r for r in self.rescuers if r.state in [RescuerState.IDLE, RescuerState.RETURNING]]
+        # 2. Szukamy dostępnych ratowników (w bazie IDLE lub powracających RETURNING bez przydzielonej akcji)
+        available = [
+            r for r in self.rescuers
+            if r.state in [RescuerState.IDLE, RescuerState.RETURNING] and r.current_incident is None
+        ]
 
         if available:
             # Sortujemy ratowników według najkrótszego rzeczywistego czasu dotarcia (ETA)
@@ -108,6 +111,10 @@ class Dispatcher:
         # Wykreślamy ratownika ze starego incydentu i zwracamy incydent do kolejki oczekujących
         if victim_rescuer.agent_id in old_incident.assigned_rescuers:
             old_incident.assigned_rescuers.remove(victim_rescuer.agent_id)
+        if old_incident.stretcher_holder == victim_rescuer.agent_id:
+            old_incident.stretcher_holder = None
+        if old_incident.aed_holder == victim_rescuer.agent_id:
+            old_incident.aed_holder = None
 
         if old_incident not in self.pending_incidents and not old_incident.is_resolved:
             self.pending_incidents.append(old_incident)

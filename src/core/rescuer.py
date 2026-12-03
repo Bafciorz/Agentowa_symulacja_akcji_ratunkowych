@@ -1,10 +1,11 @@
 import enum
 from typing import TYPE_CHECKING, Union, Any, Generator, Optional
 
+import networkx as nx
 import simpy
 from simpy import Timeout
 
-from src.core.incident import Incident
+from src.core.incident import Incident, Priority
 from src.routing.routing_interface import AbstractRoutingService
 
 if TYPE_CHECKING:
@@ -49,6 +50,8 @@ class Rescuer:
         self.quad_speed_factor = quad_speed_factor
         self.is_volunteer = is_volunteer
         self._using_base_quad: bool = False
+        self._carrying_stretcher: bool = False
+        self._carrying_aed: bool = False
 
         self.state: RescuerState = RescuerState.IDLE
         self.current_incident: Incident | None = None
@@ -65,11 +68,127 @@ class Rescuer:
         return self._using_base_quad or (self.speed_factor >= self.quad_speed_factor - 1e-6)
 
     @property
+    def has_stretcher(self) -> bool:
+        """Czy ratownik pobrał z bazy nosze alpejskie na bieżący wyjazd."""
+        return self._carrying_stretcher
+
+    @property
+    def has_aed(self) -> bool:
+        """Czy ratownik pobrał z bazy defibrylator AED na bieżący wyjazd."""
+        return self._carrying_aed
+
+    @property
     def effective_speed_factor(self) -> float:
         """Bieżący mnożnik prędkości uwzględniający ewentualne pobranie quada z bazy."""
         if self._using_base_quad:
             return max(self.speed_factor, self.quad_speed_factor)
         return self.speed_factor
+
+    def _can_use_quad_for(self, destination: Any) -> bool:
+        """
+        Sprawdza, czy cel jest osiągalny z bieżącego węzła po krawędziach dostępnych dla quada
+        (atrybut `quad_accessible`, z fallbackiem do `on_path`).
+        """
+        if destination == self.current_node:
+            return False
+
+        if hasattr(self.routing_service, "is_quad_accessible"):
+            return bool(self.routing_service.is_quad_accessible(self.current_node, destination))
+
+        graph = getattr(self.routing_service, "graph", None)
+        if graph is None:
+            return True
+
+        if self.current_node not in graph or destination not in graph:
+            return False
+
+        try:
+            path = self.routing_service.get_path(
+                self.current_node,
+                destination,
+                speed_factor=max(self.speed_factor, self.quad_speed_factor),
+                is_quad=True,
+            )
+        except (nx.NetworkXNoPath, nx.NodeNotFound, ValueError, KeyError):
+            return False
+
+        if not path or len(path) <= 1:
+            return False
+
+        for u, v in zip(path[:-1], path[1:]):
+            edge_data = graph.get_edge_data(u, v)
+            if edge_data is None:
+                return False
+            if not bool(edge_data.get("quad_accessible", edge_data.get("on_path", True))):
+                return False
+        return True
+
+    def _checkout_base_equipment(self, incident: Incident) -> None:
+        """
+        Pobiera sprzęt z garażu i magazynu bazy przy wyruszeniu ratownika do zdarzenia:
+        - quada (jeśli dostępny i cel osiągalny po krawędziach quad_accessible),
+        - nosze alpejskie (dla wypadków wieloratowniczych / HIGH),
+        - defibrylator AED (dla stanów krytycznych CRITICAL).
+        """
+        if (
+            self.base is None
+            or self.current_node != self.base_node
+            or self._mid_edge is not None
+        ):
+            return
+
+        if (
+            not self.is_using_quad
+            and self._can_use_quad_for(incident.target_node)
+            and self.base.checkout_quad()
+        ):
+            self._using_base_quad = True
+            print(
+                f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera quada z garażu bazy {self.base.name} "
+                f"(pozostało: {self.base.available_quads})."
+            )
+
+        needs_stretcher = incident.required_rescuers >= 2 or incident.priority == Priority.HIGH
+        if (
+            needs_stretcher
+            and not self._carrying_stretcher
+            and incident.stretcher_holder is None
+            and self.base.checkout_stretcher()
+        ):
+            self._carrying_stretcher = True
+            incident.stretcher_holder = self.agent_id
+            print(
+                f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera nosze alpejskie z magazynu bazy {self.base.name} "
+                f"(pozostało: {self.base.available_stretchers})."
+            )
+
+        needs_aed = incident.priority == Priority.CRITICAL
+        if (
+            needs_aed
+            and not self._carrying_aed
+            and incident.aed_holder is None
+            and self.base.checkout_aed()
+        ):
+            self._carrying_aed = True
+            incident.aed_holder = self.agent_id
+            print(
+                f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera defibrylator AED z magazynu bazy {self.base.name} "
+                f"(pozostało: {self.base.available_aed})."
+            )
+
+    def _return_base_equipment(self) -> None:
+        """Zwraca pobrany sprzęt (quad, nosze, AED) do garażu/magazynu bazy macierzystej."""
+        if self.base is None:
+            return
+        if self._using_base_quad:
+            self.base.return_quad()
+            self._using_base_quad = False
+        if self._carrying_stretcher:
+            self.base.return_stretcher()
+            self._carrying_stretcher = False
+        if self._carrying_aed:
+            self.base.return_aed()
+            self._carrying_aed = False
 
     def _safe_reverse_edge_time(self, u: Any, v: Any, forward_time: float, speed: Optional[float] = None) -> float:
         """Zwraca czas przejścia krawędzi powrotnej (v -> u) lub przybliżenie czasem przednim."""
@@ -100,6 +219,7 @@ class Rescuer:
             and self._mid_edge is None
             and self.base is not None
             and self.base.available_quads > 0
+            and self._can_use_quad_for(destination)
         )
         est_speed = (
             max(self.speed_factor, self.quad_speed_factor)
@@ -267,20 +387,9 @@ class Rescuer:
 
         # 2. EN_ROUTE: Marsz do poszkodowanego
         while True:
-            # Jeśli ratownik rusza z bazy i w garażu stacji stoi wolny quad -> pobiera go na czas wyjazdu
-            if (
-                self.current_incident is not None
-                and self.current_node == self.base_node
-                and self._mid_edge is None
-                and not self.is_using_quad
-                and self.base is not None
-                and self.base.checkout_quad()
-            ):
-                self._using_base_quad = True
-                print(
-                    f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera quada z garażu bazy {self.base.name} "
-                    f"(pozostało: {self.base.available_quads})."
-                )
+            # Jeśli ratownik rusza z bazy -> pobiera wymagany sprzęt z garażu/magazynu stacji
+            if self.current_incident is not None:
+                self._checkout_base_equipment(self.current_incident)
 
             # Pętla obsługi incydentu (lub kolejnych incydentów z rzędu)
             while self.current_incident is not None:
@@ -322,10 +431,8 @@ class Rescuer:
                     # Jeśli w drodze powrotnej dostał wezwanie -> wraca do pętli wypadku
                     if self.current_incident is not None:
                         continue
-            # 5. IDLE: Ratownik z powrotem w bazie (zwrot sprzętu do garażu stacji)
-            if self._using_base_quad and self.base is not None:
-                self.base.return_quad()
-                self._using_base_quad = False
+            # 5. IDLE: Ratownik z powrotem w bazie (zwrot sprzętu do garażu/magazynu stacji)
+            self._return_base_equipment()
             self.state = RescuerState.IDLE
             print(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
             # Jeśli coś wpadło do kolejki w ostatniej chwili:

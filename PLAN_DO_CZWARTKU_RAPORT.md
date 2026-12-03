@@ -24,11 +24,11 @@
 **Cel:** Zbudować model stacji GOPR z zasobami, przygotować realne lokalizacje pod optymalizację położenia baz i złożyć czwartkowy raport.
 
 ### Zadania (Środa – Czwartek wieczór):
-- [ ] **1. Klasa `RescueBase` (`src/core/base.py`):**
+- [x] **1. Klasa `RescueBase` (`src/core/base.py`):**
   * Atrybuty lokalizacji: `base_id`, `name`, `lat`, `lon` (`x_metric`, `y_metric`) oraz `node_id` + funkcja automatycznie przypinająca bazę po współrzędnych GPS do najbliższego węzła szlakowego na siatce `100 m` (KDTree).
   * Ograniczenia pod optymalizator: `allow_volunteers` (doliny = `True`, szczyty = `False`), `allow_quads`, `has_ambulance_access`, `max_staff`.
   * Zasoby stacji: przypisana obsada (`professionals`, `volunteers`) oraz sprzęt w garażu (`quads`, `stretchers`, `aed`) pobierany przez ratownika przy wyjściu z bazy i zwracany po powrocie.
-- [ ] **2. Katalog potencjalnych lokalizacji baz (`config/candidate_bases.json` lub moduł w `src/core/`):**
+- [x] **2. Katalog potencjalnych lokalizacji baz (`config/candidate_bases.json` lub moduł w `src/core/`):**
   * Zdefiniowanie ok. **12–15 prawdziwych punktów kandydujących w Gorcach** (obecne: *Turbacz, Stare Wierchy, Kowaniec, Rabka* + potencjalne nowe dyżurki: *Przełęcz Knurowska, Koninki, Tobołów, Rzeki, Przełęcz Przysłop, Ochotnica Górna, Hala Długa, Polana pod Gorcem, Lubań*).
   * Przystosowanie `simulation_runner.py`, aby przyjmował podzbiór wybranych obiektów `RescueBase` z tej puli kandydatów (gotowe wejście pod przyszły optymalizator wybierający np. najlepsze 3–4 lokalizacje z 15!).
 - [ ] **3. Spinanie raportu w Czwartek wieczorem (`raport.tex`):**

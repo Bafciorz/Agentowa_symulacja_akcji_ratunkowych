@@ -1,5 +1,58 @@
 # Symulacja Akcji Ratunkowych GOPR - Model Terenu i Agentów
 
+## Szybki start – uruchamianie symulacji i testów
+
+### 1. Aktywacja środowiska Conda
+```bash
+conda activate gopr_sim
+```
+*(Jeśli tworzysz środowisko od zera na podstawie `environment.yml`: `conda env create -f environment.yml`.)*
+
+### 2. Uruchomienie głównej symulacji na szlakach Gorców
+```bash
+python run_simulation.py
+```
+*(równoważnie: `python run_gorce_trails_simulation.py`)*
+
+Uruchamia pełny dyżur operacyjny GOPR w SimPy (niejednorodny proces Poissona, Triage, koordynacja noszowa `simpy.AllOf`, fizyka terenu Campbell–Sullivan, warunki pogodowe) oraz generuje interaktywną mapę topograficzną `gorce_rescue_map.html` do otwarcia w przeglądarce.
+
+### 3. Prosty scenariusz testowy (węzły 0..8)
+```bash
+python run_simulation.py --mock
+```
+
+### 4. Uruchomienie ewaluatora z katalogiem baz `RescueBase` (pojedynczo i wielokrotnie)
+Bazy kandydujące są zdefiniowane w `config/candidate_bases.json` i automatycznie przypinane do najbliższego węzła szlakowego grafu (`node_id` przez `cKDTree` w EPSG:2180).
+
+Pojedyncza ewaluacja z linii poleceń:
+```bash
+python -c "from src.core import RescueBaseCatalog; from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation; cat = RescueBaseCatalog.load_default(); bases = cat.build_configuration({'Schronisko_Turbacz': {'professionals': 2, 'quads': 1}, 'Kowaniec_NowyTarg': {'professionals': 1, 'volunteers': 1, 'quads': 1}}); res = run_simulation_evaluation(bases, BenchmarkDataset.generate(20, seed=42)); print(res.summary_dict())"
+```
+
+Seria kilku stochastycznych replikacji dla wybranej konfiguracji baz (w Pythonie):
+```python
+from src.core import RescueBaseCatalog
+from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation
+
+catalog = RescueBaseCatalog.load_default()
+bases = catalog.build_configuration({
+    "Schronisko_Turbacz": {"professionals": 2, "quads": 1},
+    "Kowaniec_NowyTarg": {"professionals": 1, "volunteers": 1, "quads": 1},
+})
+
+for seed in [1, 2, 3, 4, 5]:
+    dataset = BenchmarkDataset.generate(num_incidents=30, seed=seed)
+    res = run_simulation_evaluation(allocation=bases, benchmark_incidents=dataset)
+    print(seed, res.mean_response_time, res.p95_critical_response_time, res.compute_fitness())
+```
+
+### 5. Uruchomienie testów jednostkowych
+```bash
+pytest tests/ -v
+```
+
+---
+
 ## Moduł Topografii, Siatki Terenu 3D i Szlaków Turystycznych
 
 Wszystkie narzędzia związane z pozyskiwaniem danych, budową siatki terenu, integracją szlaków oraz wizualizacją 3D znajdują się wyłącznie w podkatalogach katalogu `data/`:
@@ -106,6 +159,7 @@ python data/visualizers/visualize_terrain_3d.py
 ```text
 Agentowa_symulacja_akcji_ratunkowych/
 ├── config/                      # Pliki konfiguracyjne symulacji (YAML / JSON)
+│   └── candidate_bases.json     # Katalog 14 lokalizacji kandydujących baz GOPR w Gorcach
 ├── data/                        # Wszystkie dane GIS oraz narzędzia przetwarzania terenu
 │   ├── dem/                     # Rzędne wysokościowe i raster
 │   │   ├── gorce_dem.tif        # Sklejony i przycięty satelitarny raster GeoTIFF (Copernicus DEM 30m)
@@ -128,14 +182,13 @@ Agentowa_symulacja_akcji_ratunkowych/
 │       └── visualize_terrain_3d.py    # Skrypt uruchomieniowy CLI wizualizacji 3D
 ├── notebooks/                   # Notatniki Jupyter (.ipynb)
 ├── src/                         # Moduły symulacji
-│   ├── core/                    # Silnik DES + ABM w SimPy (ratownicy, dyspozytor, incydenty)
-│   ├── routing/                 # Warstwa trasowania ratowników (routing_interface, mock_routing)
-│   ├── sar/                     # Poszukiwania Search & Rescue
-│   └── metrics/                 # Metryki efektywności i czasy dotarcia
+│   ├── core/                    # Silnik DES + ABM w SimPy (bazy RescueBase, ratownicy, dyspozytor, incydenty, generator stochastyczny)
+│   ├── routing/                 # Warstwa trasowania ratowników i zaginionego (szlaki Gorców, DEM, LPB)
+│   ├── sar/                     # Poszukiwania Search & Rescue (LostPerson, SearchManager)
+│   └── metrics/                 # Ewaluator symulacji, BenchmarkDataset i metryki (simulation_runner.py)
 ├── tests/                       # Testy jednostkowe (pytest)
-│   ├── test_rescuer.py
-│   ├── test_team_coordination.py
-│   └── test_terrain_graph.py
+├── run_simulation.py            # Główny punkt wejścia (szlaki Gorców / --mock)
+├── run_gorce_trails_simulation.py # Scenariusz na szlakach Gorców z generowaniem mapy HTML
 ├── environment.yml              # Konfiguracja środowiska Conda
 └── README.md                    # Dokumentacja projektu
 ```

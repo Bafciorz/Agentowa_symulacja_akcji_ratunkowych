@@ -76,6 +76,8 @@ class RescueBase:
     _available_stretchers: int = field(init=False, default=0, repr=False)
     _available_aed: int = field(init=False, default=0, repr=False)
     _quad_store: Optional[simpy.Container] = field(init=False, default=None, repr=False)
+    _stretcher_store: Optional[simpy.Container] = field(init=False, default=None, repr=False)
+    _aed_store: Optional[simpy.Container] = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.x_metric is None or self.y_metric is None:
@@ -113,11 +115,22 @@ class RescueBase:
         """Liczba wolnych defibrylatorów AED w magazynie bazy."""
         return self._available_aed
 
+    @property
+    def aed(self) -> int:
+        """Alias dla aed_units (liczba defibrylatorów AED przypisanych do bazy)."""
+        return self.aed_units
+
+    @aed.setter
+    def aed(self, value: int) -> None:
+        self.aed_units = max(0, int(value))
+
     def with_staffing(
         self,
         professionals: int = 0,
         volunteers: int = 0,
         quads: int = 0,
+        stretchers: Optional[int] = None,
+        aed_units: Optional[int] = None,
         clamp: bool = False,
     ) -> "RescueBase":
         """
@@ -129,6 +142,8 @@ class RescueBase:
             professionals=int(professionals),
             volunteers=int(volunteers),
             quads=int(quads),
+            stretchers=self.stretchers if stretchers is None else max(0, int(stretchers)),
+            aed_units=self.aed_units if aed_units is None else max(0, int(aed_units)),
         )
         if clamp:
             copy_base.clamp_allocation()
@@ -188,10 +203,26 @@ class RescueBase:
         self._available_quads = max(0, int(self.quads))
         self._available_stretchers = max(0, int(self.stretchers))
         self._available_aed = max(0, int(self.aed_units))
-        if env is not None and self.quads > 0:
-            self._quad_store = simpy.Container(env, capacity=int(self.quads), init=int(self.quads))
+        if env is not None:
+            self._quad_store = (
+                simpy.Container(env, capacity=int(self.quads), init=int(self.quads))
+                if self.quads > 0
+                else None
+            )
+            self._stretcher_store = (
+                simpy.Container(env, capacity=int(self.stretchers), init=int(self.stretchers))
+                if self.stretchers > 0
+                else None
+            )
+            self._aed_store = (
+                simpy.Container(env, capacity=int(self.aed_units), init=int(self.aed_units))
+                if self.aed_units > 0
+                else None
+            )
         else:
             self._quad_store = None
+            self._stretcher_store = None
+            self._aed_store = None
 
     def checkout_quad(self) -> bool:
         """
@@ -216,6 +247,8 @@ class RescueBase:
         """Pobiera nosze alpejskie z magazynu bazy."""
         if self._available_stretchers > 0:
             self._available_stretchers -= 1
+            if self._stretcher_store is not None and self._stretcher_store.level > 0:
+                self._stretcher_store.get(1)
             return True
         return False
 
@@ -223,6 +256,24 @@ class RescueBase:
         """Zwraca nosze alpejskie do magazynu bazy."""
         if self._available_stretchers < self.stretchers:
             self._available_stretchers += 1
+            if self._stretcher_store is not None and self._stretcher_store.level < self._stretcher_store.capacity:
+                self._stretcher_store.put(1)
+
+    def checkout_aed(self) -> bool:
+        """Pobiera defibrylator AED z magazynu bazy."""
+        if self._available_aed > 0:
+            self._available_aed -= 1
+            if self._aed_store is not None and self._aed_store.level > 0:
+                self._aed_store.get(1)
+            return True
+        return False
+
+    def return_aed(self) -> None:
+        """Zwraca defibrylator AED do magazynu bazy."""
+        if self._available_aed < self.aed_units:
+            self._available_aed += 1
+            if self._aed_store is not None and self._aed_store.level < self._aed_store.capacity:
+                self._aed_store.put(1)
 
     # ------------------------------------------------------------------
     # Przypinanie bazy do grafu terenu (100 m DEM lub graf szlakowy)
@@ -306,7 +357,7 @@ class RescueBase:
             volunteers=int(data.get("volunteers", 0)),
             quads=int(data.get("quads", 0)),
             stretchers=int(data.get("stretchers", 2)),
-            aed_units=int(data.get("aed_units", 1)),
+            aed_units=int(data.get("aed_units", data.get("aed", 1))),
         )
 
 
@@ -330,6 +381,10 @@ def _is_node_on_trail(graph: nx.DiGraph, node_id: Any, node_data: Dict[str, Any]
     for _, _, edata in graph.out_edges(node_id, data=True):
         if bool(edata.get("on_path", False)) or bool(edata.get("is_trail", False)):
             return True
+    if graph.is_directed():
+        for _, _, edata in graph.in_edges(node_id, data=True):
+            if bool(edata.get("on_path", False)) or bool(edata.get("is_trail", False)):
+                return True
     return False
 
 
@@ -467,6 +522,8 @@ class RescueBaseCatalog:
                 professionals=spec.get("professionals", 0),
                 volunteers=spec.get("volunteers", 0),
                 quads=spec.get("quads", 0),
+                stretchers=spec.get("stretchers"),
+                aed_units=spec.get("aed_units", spec.get("aed")),
                 clamp=clamp,
             )
             if not clamp:
