@@ -183,7 +183,11 @@ def main():
     river_edges = sum(1 for _, _, d in edges if d.get("edge_type") in ("river", "water_body"))
     bridge_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "bridge")
     connector_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "connector")
-    travel_times = [d.get("travel_time_min", 0.0) for _, _, d in edges]
+    edge_constants = [
+        d.get("edge_time_constant_min", 0.0)
+        for _, _, d in edges
+        if d.get("edge_type") not in ("river", "water_body")
+    ]
 
     print("\n" + "=" * 80)
     print(" STATYSTYKI WYGENEROWANEGO GRAFU:")
@@ -207,8 +211,8 @@ def main():
     print(f" Maksymalne podejście pod górę:     +{max(slopes):.1f}°")
     print(f" Maksymalne zejście w dół:          {min(slopes):.1f}°")
     print(f" Średnia długość krawędzi 3D:       {sum(dists_3d)/len(dists_3d):.1f} m")
-    if travel_times:
-        print(f" Średni czas pokonania krawędzi:    {sum(travel_times)/len(travel_times):.2f} min")
+    if edge_constants:
+        print(f" Średnia stała czasowa krawędzi:    {sum(edge_constants)/len(edge_constants):.2f} min (Campbell & Sullivan)")
     print(f"\n Plik grafu zapisany w: {output_graph_path}")
     print(" Następny krok: uruchom wizualizację mapy 3D (szlaki na czerwono, wody na niebiesko):")
     print(" -> python data/visualizers/visualize_terrain_3d.py")

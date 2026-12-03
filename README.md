@@ -64,15 +64,15 @@ Działa **w 100% offline**. Wczytuje punkty siatki `data/dem/terrain_points.json
 2. **Warstwa szlaków (`node_type="trail"`, `edge_type="trail"`):** punkty szlaków są dodawane do grafu **na ich dokładnych oryginalnych współrzędnych** (z ciągłą interpolacją dwuliniową wysokości z rastra `gorce_dem.tif` lub IDW) i łączone wzdłuż przebiegu szlaku (`on_path=True`, opór `1.0x`). Odizolowane fragmenty ścieżek wewnątrz mapy niepołączone z główną siecią szlaków są automatycznie odfiltrowywane (zachowywana jest główna sieć oraz szlaki brzegowe o długości $\ge 500\text{ m}$; można to wyłączyć flagą `--keep-isolated-trails`).
 3. **Warstwa hydrograficzna i mostowa (`node_type="water"` / `"bridge"`):**
    * **Potoki (`water_type="stream"`, `edge_type="stream"`):** dodawane na oryginalnych współrzędnych jako przechodnie cieki (`is_stream=True`) z gęstymi łącznikami do $k=4$ najbliższych węzłów siatki po obu stronach. Krawędzie terenowe przecinające potok są usuwane, dzięki czemu każde przekroczenie potoku poza szlakiem przechodzi przez węzeł potoku.
-   * **Rzeki i zbiorniki (`water_type="river"` / `"water_body"`):** dodawane na oryginalnych współrzędnych (`is_passable=False`, bez łączników z siatką). Krawędzie ruchu przecinające rzeki i zbiorniki są fizycznie usuwane z grafu — przejście przez rzekę jest możliwe wyłącznie po szlakach oraz mostach/brodach (`edge_type="bridge"`).
+   * **Rzeki i zbiorniki (`water_type="river"` / `"water_body"`):** dodawane na oryginalnych współrzędnych (bez łączników z siatką). Krawędzie ruchu przecinające rzeki i zbiorniki są fizycznie usuwane z grafu — przejście przez rzekę jest możliwe wyłącznie po szlakach oraz mostach/brodach (`edge_type="bridge"`).
 4. **Łączniki (`edge_type="connector"`):** łączą punkty szlaków, potoków i przyczółki mostów z najbliższymi węzłami siatki terenu (bez przekraczania rzek).
 
 Dla każdego węzła i krawędzi wyliczane są atrybuty fizyczne oraz hydrograficzne:
-* `distance_2d` [m], `elevation_change` [m], `distance_3d` [m], `slope_degrees` [°], `slope_ratio`, `grade_pct`
+* `distance_2d` [m], `elevation_change` [m], `distance_3d` [m], `slope_degrees` [°]
 * `on_path` – flaga logiczna (czy odcinek biegnie po szlaku / moście)
 * `edge_type` – typ krawędzi (`"terrain"`, `"trail"`, `"stream"`, `"river"`, `"water_body"`, `"bridge"`, `"connector"`)
-* `eta_roughness` – współczynnik szorstkości/oporu podłoża
-* `speed_kmh`, `travel_time_min`, `weight` – prędkość i czas przejścia wg **funkcji Toblera**
+* `eta_roughness` – współczynnik szorstkości/oporu podłoża (używany m.in. w modelu energetycznym Pandolfa)
+* `edge_time_constant_min` – prekomputowana stała czasowa krawędzi [min] wg modelu Lorentza (**Campbell & Sullivan**), wykorzystywana bezpośrednio przez `TerrainRoutingService`
 * `is_stream` – flaga logiczna oznaczająca odcinek/węzeł wzdłuż potoku
 * `near_water` – bezpośrednie sąsiedztwo cieku ($d \le 50\text{ m}$)
 * `water_proximity` – ciągła bliskość wody w $[0.0, 1.0]$ od prostopadłej odległości $d$: $1.0$ dla $d \le 50\text{ m}$, $\exp(-(d-50)/100)$ dla $50\text{ m} < d \le 250\text{ m}$, $0.0$ dla $d > 250\text{ m}$

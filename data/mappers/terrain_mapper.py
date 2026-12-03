@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Moduł odpowiedzialny za mapowanie punktów wysokościowych na graf przestrzenny terenu (2D/3D)
-oraz integrację ze szlakami turystycznymi i modelem oporu terenu (Tobler + Friction Map).
+oraz integrację ze szlakami turystycznymi, siecią wodną i modelem ruchu (Campbell & Sullivan).
 Lokalizacja: data/mappers/terrain_mapper.py
 """
 
@@ -39,19 +39,18 @@ class TerrainGraphMapper:
            kolejne punkty wzdłuż przebiegu szlaku.
         4. Krawędzie łącznikowe (edge_type="connector", on_path=False, opór pozaszlakowy)
            łączące każdy punkt szlaku z k najbliższymi węzłami siatki terenu.
-    - Obliczanie parametrów fizycznych krawędzi:
+    - Obliczanie parametrów fizycznych i hydrograficznych krawędzi:
         * distance_2d: rzut poziomy w metrach
         * elevation_change: różnica wysokości dz (+ pod górę, - w dół)
         * distance_3d: rzeczywista odległość w przestrzeni 3D w metrach
         * slope_degrees: kąt nachylenia stoku (-90° do +90°)
-        * slope_ratio: tangens kąta stoku (dz / d2d)
-        * grade_pct: nachylenie wyrażone w procentach [%]
-        * on_path: flaga oznaczająca krawędź szlaku turystycznego
-        * edge_type: typ krawędzi ("terrain", "trail", "connector")
-        * eta_roughness: współczynnik szorstkości/oporu podłoża (1.0 szlak, >= 1.0 bezdroża)
-        * speed_kmh: wypadkowa prędkość marszu ratownika wg funkcji Toblera
-        * travel_time_min: czas pokonania krawędzi w minutach
-        * weight: waga krawędzi do algorytmów trasowania (równa travel_time_min)
+        * on_path: flaga oznaczająca krawędź szlaku turystycznego / mostu
+        * edge_type: typ krawędzi ("terrain", "trail", "stream", "river", "water_body", "bridge", "connector")
+        * eta_roughness: współczynnik szorstkości/oporu podłoża (używany m.in. w modelu Pandolfa)
+        * edge_time_constant_min: prekomputowana stała czasowa krawędzi [min] wg modelu Campbella i Sullivana
+        * is_stream: czy krawędź biegnie wzdłuż potoku górskiego
+        * near_water: czy krawędź leży w bezpośrednim sąsiedztwie wody (<= 50 m)
+        * water_proximity: ciągła bliskość wody w zakresie [0.0, 1.0]
     - Zapis grafu do formatu GraphML.
     - Odczyt gotowego grafu z formatu GraphML.
     """
@@ -121,6 +120,40 @@ class TerrainGraphMapper:
         return prox, near_mask
 
     @staticmethod
+    def _compute_edge_time_constant_min(
+        dist_2d: float,
+        dist_3d: float,
+        dz: float,
+        on_path: bool,
+        eta_roughness: float,
+        c: float = 1.15,
+        theta_0: float = -2.6,
+        w: float = 14.5,
+        d: float = 0.22,
+        e: float = -0.0018,
+        off_path_factor: float = 0.67,
+        steep_slope_factor: float = 1.0,
+    ) -> float:
+        """
+        Wylicza prekomputowaną stałą czasową krawędzi [min] wg modelu Lorentza (Campbell & Sullivan),
+        zgodną z TerrainRoutingService.precompute_edge_constant().
+        """
+        if dist_3d <= 1e-6:
+            return 0.0
+
+        dist_2d_safe = max(dist_2d, 1e-6)
+        slope_s = dz / dist_2d_safe
+        theta_deg = math.degrees(math.atan(slope_s))
+        v_base = max(
+            (c / (1.0 + ((theta_deg - theta_0) / w) ** 2)) + d + e * theta_deg,
+            0.08,
+        )
+        k_terrain = 1.0 if on_path else (off_path_factor / max(1.0, eta_roughness))
+        k_steep = steep_slope_factor if abs(slope_s) > 0.27 else 1.0
+        v_edge_base = max(v_base * k_terrain * k_steep, 1e-9)
+        return round((dist_3d / v_edge_base) / 60.0, 6)
+
+    @staticmethod
     def _compute_edge_attributes(
         u_node: Dict[str, Any],
         v_node: Dict[str, Any],
@@ -130,9 +163,8 @@ class TerrainGraphMapper:
         is_stream: bool = False,
         near_water: bool = False,
         water_proximity: float = 0.0,
-        is_passable: bool = True
     ) -> Dict[str, Any]:
-        """Wylicza fizyczne atrybuty krawędzi (odległości 2D/3D, nachylenie, prędkość Toblera, czas przejścia, woda)."""
+        """Wylicza fizyczne atrybuty krawędzi (odległości 2D/3D, nachylenie, stałą Campbella-Sullivana, wodę)."""
         dx = v_node["x_metric"] - u_node["x_metric"]
         dy = v_node["y_metric"] - u_node["y_metric"]
         dist_2d = math.hypot(dx, dy)
@@ -141,24 +173,9 @@ class TerrainGraphMapper:
         dist_3d = math.sqrt(dist_2d**2 + dz**2)
 
         if dist_2d > 1e-6:
-            slope_ratio = dz / dist_2d
             slope_degrees = math.degrees(math.atan2(dz, dist_2d))
         else:
-            slope_ratio = 0.0
             slope_degrees = 0.0
-        grade_pct = slope_ratio * 100.0
-
-        # 1. Prędkość marszu wg funkcji Toblera [km/h]
-        v_tobler = 6.0 * math.exp(-3.5 * abs(slope_ratio + 0.05))
-        v_tobler = max(0.1, v_tobler)
-
-        # 2. Efektywna prędkość z uwzględnieniem oporu podłoża oraz czas przejścia [min]
-        speed_kmh = v_tobler / friction
-        speed_m_per_min = speed_kmh * (1000.0 / 60.0)
-        if dist_3d <= 1e-6:
-            travel_time_min = 0.0
-        else:
-            travel_time_min = dist_3d / speed_m_per_min if speed_m_per_min > 0 else 999.0
 
         eta_roughness = (
             round(max(1.0, float(friction)), 4)
@@ -166,23 +183,26 @@ class TerrainGraphMapper:
             else round(max(1.0, 0.67 * float(friction)), 4)
         )
 
+        edge_time_constant_min = TerrainGraphMapper._compute_edge_time_constant_min(
+            dist_2d=dist_2d,
+            dist_3d=dist_3d,
+            dz=dz,
+            on_path=on_path,
+            eta_roughness=eta_roughness,
+        )
+
         return {
             "distance_2d": round(dist_2d, 2),
             "distance_3d": round(dist_3d, 2),
             "elevation_change": round(dz, 2),
             "slope_degrees": round(slope_degrees, 2),
-            "slope_ratio": round(slope_ratio, 4),
-            "grade_pct": round(grade_pct, 2),
             "on_path": bool(on_path),
             "edge_type": str(edge_type),
             "eta_roughness": eta_roughness,
-            "speed_kmh": round(speed_kmh, 2),
-            "travel_time_min": round(travel_time_min, 4),
-            "weight": round(travel_time_min, 4),
+            "edge_time_constant_min": edge_time_constant_min,
             "is_stream": bool(is_stream),
             "near_water": bool(near_water),
             "water_proximity": float(water_proximity),
-            "is_passable": bool(is_passable),
         }
 
     def _sample_trail_elevations(
@@ -458,8 +478,8 @@ class TerrainGraphMapper:
         proximity_geoms: List[Any] = []
 
         # Rejestry węzłów dodawanych na oryginalnych pozycjach
-        # (node_id, x_m, y_m, node_type, water_type, on_path, is_stream, is_passable)
-        new_nodes_meta: List[Tuple[str, float, float, str, str, bool, bool, bool]] = []
+        # (node_id, x_m, y_m, node_type, water_type, on_path, is_stream)
+        new_nodes_meta: List[Tuple[str, float, float, str, str, bool, bool]] = []
 
         stream_coord_map: Dict[Tuple[float, float], str] = {}
         river_coord_map: Dict[Tuple[float, float], str] = {}
@@ -482,14 +502,13 @@ class TerrainGraphMapper:
             wtype: str,
             on_p: bool,
             is_str: bool,
-            passable: bool
         ) -> str:
             key = (round(x_v, 1), round(y_v, 1))
             nid = cmap.get(key)
             if nid is None:
                 nid = f"{prefix}_{len(cmap)}"
                 cmap[key] = nid
-                new_nodes_meta.append((nid, x_v, y_v, ntype, wtype, on_p, is_str, passable))
+                new_nodes_meta.append((nid, x_v, y_v, ntype, wtype, on_p, is_str))
             return nid
 
         raw_bridges: List[Any] = []
@@ -513,7 +532,7 @@ class TerrainGraphMapper:
                     coords_exp = expand_line_coords(ln)
                     chain: List[str] = []
                     for px, py in coords_exp:
-                        nid = register_node(stream_coord_map, "W_S", px, py, "water", "stream", False, True, True)
+                        nid = register_node(stream_coord_map, "W_S", px, py, "water", "stream", False, True)
                         if not chain or chain[-1] != nid:
                             chain.append(nid)
                     for u_id, v_id in zip(chain[:-1], chain[1:]):
@@ -527,7 +546,7 @@ class TerrainGraphMapper:
                     coords_exp = expand_line_coords(ln)
                     chain = []
                     for px, py in coords_exp:
-                        nid = register_node(river_coord_map, "W_R", px, py, "water", "river", False, False, False)
+                        nid = register_node(river_coord_map, "W_R", px, py, "water", "river", False, False)
                         if not chain or chain[-1] != nid:
                             chain.append(nid)
                     for u_id, v_id in zip(chain[:-1], chain[1:]):
@@ -546,7 +565,7 @@ class TerrainGraphMapper:
                     coords_exp = expand_line_coords(ln)
                     chain = []
                     for px, py in coords_exp:
-                        nid = register_node(wbody_coord_map, "W_L", px, py, "water", "water_body", False, False, False)
+                        nid = register_node(wbody_coord_map, "W_L", px, py, "water", "water_body", False, False)
                         if not chain or chain[-1] != nid:
                             chain.append(nid)
                     for u_id, v_id in zip(chain[:-1], chain[1:]):
@@ -565,7 +584,7 @@ class TerrainGraphMapper:
                     raw_c = list(ln.coords)
                     chain = []
                     for px, py in raw_c:
-                        nid = register_node(bridge_coord_map, "B", float(px), float(py), "bridge", "", True, False, True)
+                        nid = register_node(bridge_coord_map, "B", float(px), float(py), "bridge", "", True, False)
                         if not chain or chain[-1] != nid:
                             chain.append(nid)
                     if len(chain) >= 2:
@@ -575,7 +594,7 @@ class TerrainGraphMapper:
                             pair = (u_id, v_id) if u_id < v_id else (v_id, u_id)
                             bridge_edge_pairs.add(pair)
                 for pt in b_pts:
-                    nid = register_node(bridge_coord_map, "B", float(pt.x), float(pt.y), "bridge", "", True, False, True)
+                    nid = register_node(bridge_coord_map, "B", float(pt.x), float(pt.y), "bridge", "", True, False)
                     ford_point_ids.add(nid)
 
         stats["stream_nodes"] = len(stream_coord_map)
@@ -601,7 +620,7 @@ class TerrainGraphMapper:
                 dem_raster_path=dem_raster_path
             )
 
-            for idx_w, (nid, x_m, y_m, ntype, wtype, on_p, is_str, passable) in enumerate(new_nodes_meta):
+            for idx_w, (nid, x_m, y_m, ntype, wtype, on_p, is_str) in enumerate(new_nodes_meta):
                 is_water_node = (ntype == "water")
                 G.add_node(
                     nid,
@@ -618,7 +637,6 @@ class TerrainGraphMapper:
                     is_stream=bool(is_str),
                     near_water=bool(is_water_node),
                     water_proximity=1.0 if is_water_node else 0.0,
-                    is_passable=bool(passable),
                 )
 
             # 1. Krawędzie potoków (przechodnie, is_stream=True)
@@ -628,33 +646,33 @@ class TerrainGraphMapper:
                     u_id, v_id,
                     **self._compute_edge_attributes(
                         un, vn, on_path=False, friction=off_trail_friction, edge_type="stream",
-                        is_stream=True, near_water=True, water_proximity=1.0, is_passable=True
+                        is_stream=True, near_water=True, water_proximity=1.0
                     )
                 )
                 G.add_edge(
                     v_id, u_id,
                     **self._compute_edge_attributes(
                         vn, un, on_path=False, friction=off_trail_friction, edge_type="stream",
-                        is_stream=True, near_water=True, water_proximity=1.0, is_passable=True
+                        is_stream=True, near_water=True, water_proximity=1.0
                     )
                 )
                 stats["stream_edges"] += 2
 
-            # 2. Krawędzie rzek i obrysów zbiorników wodnych (wizualne/geometryczne w grafie, is_passable=False, bez łączników!)
+            # 2. Krawędzie rzek i obrysów zbiorników wodnych (wizualne/geometryczne w grafie, bez łączników z siatką)
             for u_id, v_id in river_edge_pairs:
                 un, vn = G.nodes[u_id], G.nodes[v_id]
                 G.add_edge(
                     u_id, v_id,
                     **self._compute_edge_attributes(
                         un, vn, on_path=False, friction=off_trail_friction, edge_type="river",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 G.add_edge(
                     v_id, u_id,
                     **self._compute_edge_attributes(
                         vn, un, on_path=False, friction=off_trail_friction, edge_type="river",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 stats["river_edges"] += 2
@@ -665,14 +683,14 @@ class TerrainGraphMapper:
                     u_id, v_id,
                     **self._compute_edge_attributes(
                         un, vn, on_path=False, friction=off_trail_friction, edge_type="water_body",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 G.add_edge(
                     v_id, u_id,
                     **self._compute_edge_attributes(
                         vn, un, on_path=False, friction=off_trail_friction, edge_type="water_body",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 stats["water_body_edges"] += 2
@@ -684,14 +702,14 @@ class TerrainGraphMapper:
                     u_id, v_id,
                     **self._compute_edge_attributes(
                         un, vn, on_path=True, friction=trail_friction, edge_type="bridge",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=True
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 G.add_edge(
                     v_id, u_id,
                     **self._compute_edge_attributes(
                         vn, un, on_path=True, friction=trail_friction, edge_type="bridge",
-                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=True
+                        is_stream=False, near_water=True, water_proximity=1.0
                     )
                 )
                 stats["bridge_edges"] += 2
@@ -799,7 +817,7 @@ class TerrainGraphMapper:
                 poly_tree = STRtree(water_body_polys)
                 walkable_nids = [
                     nid for nid, nd in G.nodes(data=True)
-                    if nd.get("node_type") in ("terrain", "stream", "water") and nd.get("is_passable", True)
+                    if nd.get("node_type") in ("terrain", "water") and nd.get("water_type", "") not in ("river", "water_body")
                 ]
                 if walkable_nids:
                     wn_pts = shp_points(
@@ -1073,7 +1091,6 @@ class TerrainGraphMapper:
                 is_stream=False,
                 near_water=False,
                 water_proximity=0.0,
-                is_passable=True,
             )
 
         # 8 kierunków sąsiedztwa w regularnej siatce terenu
@@ -1234,7 +1251,6 @@ class TerrainGraphMapper:
                                 is_stream=False,
                                 near_water=False,
                                 water_proximity=0.0,
-                                is_passable=True,
                             )
 
                         # 2. Dodanie dwukierunkowych krawędzi wzdłuż szlaków
@@ -1388,15 +1404,12 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
-            data["is_passable"] = _parse_bool(data.get("is_passable", True), True)
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
             data["distance_3d"] = float(data.get("distance_3d", 0.0))
             data["elevation_change"] = float(data.get("elevation_change", 0.0))
             data["slope_degrees"] = float(data.get("slope_degrees", 0.0))
-            data["slope_ratio"] = float(data.get("slope_ratio", 0.0))
-            data["grade_pct"] = float(data.get("grade_pct", 0.0))
             data["on_path"] = _parse_bool(data.get("on_path", data.get("is_trail", False)), False)
             if "edge_type" not in data:
                 data["edge_type"] = "trail" if data["on_path"] else "terrain"
@@ -1409,13 +1422,9 @@ class TerrainGraphMapper:
                 data["eta_roughness"] = 1.0
             if "edge_time_constant_min" in data:
                 data["edge_time_constant_min"] = float(data["edge_time_constant_min"])
-            data["speed_kmh"] = float(data.get("speed_kmh", 4.0))
-            data["travel_time_min"] = float(data.get("travel_time_min", 0.0))
-            data["weight"] = float(data.get("weight", data["travel_time_min"]))
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
-            data["is_passable"] = _parse_bool(data.get("is_passable", True), True)
 
         if "step_meters" in G.graph:
             try:
