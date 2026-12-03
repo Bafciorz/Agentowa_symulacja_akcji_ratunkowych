@@ -51,28 +51,48 @@ Pobiera rzeczywistą sieć szlaków turystycznych (pieszych, górskich i dróg l
 python data/downloaders/download_trails_data.py
 ```
 
-#### 2. Budowa grafu rzeźby terenu i integracja szlaków (`data/mappers/build_terrain_graph.py`)
-Działa **w 100% offline**. Wczytuje punkty `data/dem/terrain_points.json` oraz szlaki `data/trails/gorce_trails.geojson`, łączy punkty w siatkę o 8-kierunkowym sąsiedztwie i dla każdej krawędzi wylicza:
-* `distance_2d` [m] – rzut poziomy
-* `elevation_change` [m] – przewyższenie ($dz$)
-* `distance_3d` [m] – rzeczywistą długość marszu w przestrzeni 3D
-* `slope_degrees` [°] – kąt nachylenia stoku (-90° do +90°)
-* `slope_ratio` – tangens kąta stoku
-* `is_trail` – flaga logiczna (czy krawędź leży w korytarzu szlaku turystycznego)
-* `surface_friction` – współczynnik oporu podłoża ($1.0$ dla szlaku, $4.0$ dla terenu pozaszlakowego)
-* `speed_kmh` – efektywną prędkość marszu ratownika wg **funkcji Toblera** z uwzględnieniem oporu podłoża
-* `travel_time_min` / `weight` – fizyczny czas pokonania krawędzi w minutach (waga dla algorytmów trasowania)
+#### 1c. Pobieranie sieci rzecznej, potoków, zbiorników wodnych i mostów (`data/downloaders/download_water_data.py`)
+Pobiera z OpenStreetMap rzeki (`waterway=river/canal`), potoki górskie (`waterway=stream/brook/ditch/drain`), zbiorniki wodne (`natural=water`) oraz mosty i brody (`bridge=*`, `ford=yes`) i zapisuje w układzie metrycznym `EPSG:2180` jako `data/water/gorce_water.geojson`.
 
 ```bash
-python data/mappers/build_terrain_graph.py
+python data/downloaders/download_water_data.py
 ```
 
-#### 3. Wizualizacja i eksploracja 3D ze szlakami (`data/visualizers/visualize_terrain_3d.py`)
+#### 2. Budowa grafu rzeźby terenu, szlaków i sieci hydrograficznej (`data/mappers/build_terrain_graph.py`)
+Działa **w 100% offline**. Wczytuje punkty siatki `data/dem/terrain_points.json`, szlaki `data/trails/gorce_trails.geojson` oraz wody `data/water/gorce_water.geojson` i buduje **wielowarstwowy graf topograficzny**:
+1. **Warstwa terenu (`node_type="terrain"`, `edge_type="terrain"`):** regularna siatka punktów o 8-kierunkowym sąsiedztwie z oporem pozaszlakowym (`4.0x`).
+2. **Warstwa szlaków (`node_type="trail"`, `edge_type="trail"`):** punkty szlaków są dodawane do grafu **na ich dokładnych oryginalnych współrzędnych** (z ciągłą interpolacją dwuliniową wysokości z rastra `gorce_dem.tif` lub IDW) i łączone wzdłuż przebiegu szlaku (`on_path=True`, opór `1.0x`). Odizolowane fragmenty ścieżek wewnątrz mapy niepołączone z główną siecią szlaków są automatycznie odfiltrowywane (zachowywana jest główna sieć oraz szlaki brzegowe o długości $\ge 500\text{ m}$; można to wyłączyć flagą `--keep-isolated-trails`).
+3. **Warstwa hydrograficzna i mostowa (`node_type="water"` / `"bridge"`):**
+   * **Potoki (`water_type="stream"`, `edge_type="stream"`):** dodawane na oryginalnych współrzędnych jako przechodnie cieki (`is_stream=True`) z gęstymi łącznikami do $k=4$ najbliższych węzłów siatki po obu stronach. Krawędzie terenowe przecinające potok są usuwane, dzięki czemu każde przekroczenie potoku poza szlakiem przechodzi przez węzeł potoku.
+   * **Rzeki i zbiorniki (`water_type="river"` / `"water_body"`):** dodawane na oryginalnych współrzędnych (`is_passable=False`, bez łączników z siatką). Krawędzie ruchu przecinające rzeki i zbiorniki są fizycznie usuwane z grafu — przejście przez rzekę jest możliwe wyłącznie po szlakach oraz mostach/brodach (`edge_type="bridge"`).
+4. **Łączniki (`edge_type="connector"`):** łączą punkty szlaków, potoków i przyczółki mostów z najbliższymi węzłami siatki terenu (bez przekraczania rzek).
+
+Dla każdego węzła i krawędzi wyliczane są atrybuty fizyczne oraz hydrograficzne:
+* `distance_2d` [m], `elevation_change` [m], `distance_3d` [m], `slope_degrees` [°], `slope_ratio`, `grade_pct`
+* `on_path` – flaga logiczna (czy odcinek biegnie po szlaku / moście)
+* `edge_type` – typ krawędzi (`"terrain"`, `"trail"`, `"stream"`, `"river"`, `"water_body"`, `"bridge"`, `"connector"`)
+* `eta_roughness` – współczynnik szorstkości/oporu podłoża
+* `speed_kmh`, `travel_time_min`, `weight` – prędkość i czas przejścia wg **funkcji Toblera**
+* `is_stream` – flaga logiczna oznaczająca odcinek/węzeł wzdłuż potoku
+* `near_water` – bezpośrednie sąsiedztwo cieku ($d \le 50\text{ m}$)
+* `water_proximity` – ciągła bliskość wody w $[0.0, 1.0]$ od prostopadłej odległości $d$: $1.0$ dla $d \le 50\text{ m}$, $\exp(-(d-50)/100)$ dla $50\text{ m} < d \le 250\text{ m}$, $0.0$ dla $d > 250\text{ m}$
+
+```bash
+# Domyślna budowa ze szlakami i siecią wodną:
+python data/mappers/build_terrain_graph.py
+
+# Opcjonalne parametry (domyślne uproszczenie: szlaki 15 m, wody 25 m):
+python data/mappers/build_terrain_graph.py --trail-connect-k 4 --water-connect-k 4 --trail-simplify 15.0 --water-simplify 25.0
+```
+
+#### 3. Wizualizacja i eksploracja 3D ze szlakami i wodami (`data/visualizers/visualize_terrain_3d.py`)
 Działa **w 100% offline**. Wczytuje wygenerowany graf `data/trails/gorce_terrain_grid.graphml` i tworzy **interaktywny model 3D WebGL (`data/trails/gorce_terrain_3d.html`)**:
-* **Szlaki na czerwono**: Węzły i krawędzie w korytarzu szlaków turystycznych są wyraźnie wyróżnione intensywnym **czerwonym kolorem**.
-* Samodzielny, lekki plik HTML do otwarcia w dowolnej przeglądarce internetowej (Chrome, Edge, Firefox).
-* Umożliwia swobodny obrót myszką 360°, płynny zoom rolką, przesuwanie kamery oraz przełączanie siatki krawędzi (Wireframe) i widoczności szlaków.
-* Zawiera dyskretny panel informacyjny z parametrami terenu i statystykami szlaków.
+* **Szlaki i mosty na czerwono**: Oryginalne węzły i odcinki szlaków są wyraźnie wyróżnione **czerwonym kolorem** nad rzeźbą terenu.
+* **Rzeki, zbiorniki i potoki na niebiesko**: Nieprzekraczalne rzeki i zbiorniki renderowane są w głębokim błękicie, a potoki górskie w jasnym błękicie (z osobnym przełącznikiem w panelu UI).
+* **Podgląd łączników**: Przycisk w panelu pozwala włączyć podgląd bursztynowych krawędzi łączących szlaki i potoki z siatką terenu.
+* Samodzielny plik HTML do otwarcia w dowolnej przeglądarce internetowej (Chrome, Edge, Firefox).
+* Umożliwia swobodny obrót myszką 360°, płynny zoom rolką, przesuwanie kamery oraz przełączanie siatki krawędzi (Wireframe), linii szlaków, węzłów szlaków oraz łączników.
+* Zawiera zwijany panel informacyjny z parametrami terenu i statystykami wszystkich warstw grafu.
 
 ```bash
 # Generuje interaktywny model HTML:

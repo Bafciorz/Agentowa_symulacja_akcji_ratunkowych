@@ -67,14 +67,20 @@ def export_3d_interactive_html(
 
     terrain_nodes = [
         (nid, d) for nid, d in nodes
-        if d.get("node_type", "terrain") != "trail"
+        if d.get("node_type", "terrain") == "terrain"
     ]
     if not terrain_nodes:
         terrain_nodes = nodes
 
     trail_nodes = [
         (nid, d) for nid, d in nodes
-        if _is_truthy(d.get("on_path", d.get("is_trail", False))) or d.get("node_type") == "trail"
+        if d.get("node_type") in ("trail", "bridge")
+        or (d.get("node_type", "terrain") != "water" and _is_truthy(d.get("on_path", d.get("is_trail", False))))
+    ]
+
+    water_nodes = [
+        (nid, d) for nid, d in nodes
+        if d.get("node_type") == "water"
     ]
 
     all_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in nodes], dtype=np.float64)
@@ -138,41 +144,57 @@ def export_3d_interactive_html(
         vertex_colors.extend(get_terrain_color(h_norm))
         node_render_pos[nid] = (rx, ry, rz)
 
-    # Węzły szlaków na ich dokładnych oryginalnych pozycjach (zabezpieczone przed chowaniem pod trójkątami siatki)
-    trail_node_vertices = []
-    trail_nodes_count = len(trail_nodes)
-    if trail_nodes:
-        tr_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in trail_nodes], dtype=np.float64)
-        tr_ys = np.array([float(d.get("y_metric", d["y"])) for _, d in trail_nodes], dtype=np.float64)
-        tr_zs = np.array([float(d["z"]) for _, d in trail_nodes], dtype=np.float64)
+    # Wspólne drzewo cKDTree na węzłach siatki terenu do wyznaczania wysokości powierzchni pod warstwami
+    k_surf = min(4, len(terrain_nodes))
+    terrain_tree = scipy.spatial.cKDTree(np.column_stack([t_norm_x, t_norm_z])) if (trail_nodes or water_nodes) else None
 
-        tr_norm_x = ((tr_xs - cx) / scale) * 100.0
-        tr_norm_z = -((tr_ys - cy) / scale) * 100.0
-        tr_norm_y = ((tr_zs - cz_min) / scale) * 100.0 * 2.2
+    def _compute_overlay_positions(overlay_nodes, y_offset: float):
+        o_xs = np.array([float(d.get("x_metric", d["x"])) for _, d in overlay_nodes], dtype=np.float64)
+        o_ys = np.array([float(d.get("y_metric", d["y"])) for _, d in overlay_nodes], dtype=np.float64)
+        o_zs = np.array([float(d["z"]) for _, d in overlay_nodes], dtype=np.float64)
 
-        # Interpolacja wysokości powierzchni siatki terenu w miejscu szlaku za pomocą cKDTree (IDW k=4)
-        k_surf = min(4, len(terrain_nodes))
-        terrain_tree = scipy.spatial.cKDTree(np.column_stack([t_norm_x, t_norm_z]))
-        s_dists, s_idxs = terrain_tree.query(np.column_stack([tr_norm_x, tr_norm_z]), k=k_surf)
+        o_norm_x = ((o_xs - cx) / scale) * 100.0
+        o_norm_z = -((o_ys - cy) / scale) * 100.0
+        o_norm_y = ((o_zs - cz_min) / scale) * 100.0 * 2.2
+
+        s_dists, s_idxs = terrain_tree.query(np.column_stack([o_norm_x, o_norm_z]), k=k_surf)
         if k_surf == 1:
             s_dists = s_dists[:, np.newaxis]
             s_idxs = s_idxs[:, np.newaxis]
 
         weights = 1.0 / np.maximum(s_dists, 1e-6) ** 2
         surf_y = np.sum(weights * t_norm_y[s_idxs], axis=1) / np.sum(weights, axis=1)
-        vis_y = np.maximum(tr_norm_y, surf_y) + 0.06
+        vis_y = np.maximum(o_norm_y, surf_y) + y_offset
 
-        for i, (nid, _) in enumerate(trail_nodes):
-            rx = round(float(tr_norm_x[i]), 3)
-            ry = round(float(vis_y[i]), 3)
-            rz = round(float(tr_norm_z[i]), 3)
+        verts_flat = []
+        for idx_o, (nid, _) in enumerate(overlay_nodes):
+            rx = round(float(o_norm_x[idx_o]), 3)
+            ry = round(float(vis_y[idx_o]), 3)
+            rz = round(float(o_norm_z[idx_o]), 3)
             node_render_pos[nid] = (rx, ry, rz)
-            trail_node_vertices.extend([rx, ry, rz])
+            verts_flat.extend([rx, ry, rz])
+        return verts_flat
 
-    # Wyodrębnienie krawędzi szlaków (czerwone) oraz krawędzi łącznikowych (szlak <-> siatka terenu)
+    # Węzły wodne (niebieskie, lekko poniżej poziomu szlaków/mostów aby mosty były na wierzchu)
+    water_node_vertices = _compute_overlay_positions(water_nodes, y_offset=0.045) if water_nodes else []
+    water_nodes_count = len(water_nodes)
+
+    # Węzły szlaków i mostów (czerwone, na wierzchu)
+    trail_node_vertices = _compute_overlay_positions(trail_nodes, y_offset=0.068) if trail_nodes else []
+    trail_nodes_count = len(trail_nodes)
+
+    # Wyodrębnienie krawędzi szlaków (czerwone), wód (niebieskie) oraz łączników (bursztynowe)
     trail_edge_vertices = []
     trail_edges_count = 0
     seen_trail_edges = set()
+
+    river_edge_vertices = []
+    river_edges_count = 0
+    seen_river_edges = set()
+
+    stream_edge_vertices = []
+    stream_edges_count = 0
+    seen_stream_edges = set()
 
     connector_edge_vertices = []
     connector_edges_count = 0
@@ -181,7 +203,9 @@ def export_3d_interactive_html(
     for u, v, d in graph.edges(data=True):
         edge_type = d.get("edge_type")
         is_trail = _is_truthy(d.get("on_path", d.get("is_trail", False)))
-        if edge_type == "trail" or (edge_type is None and is_trail):
+        is_stream = _is_truthy(d.get("is_stream", False))
+
+        if edge_type in ("trail", "bridge") or (edge_type is None and is_trail):
             edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_trail_edges:
                 continue
@@ -191,6 +215,26 @@ def export_3d_interactive_html(
                 ux, uy, uz = node_render_pos[u]
                 vx, vy, vz = node_render_pos[v]
                 trail_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
+        elif edge_type in ("river", "water_body"):
+            edge_key = (u, v) if u < v else (v, u)
+            if edge_key in seen_river_edges:
+                continue
+            seen_river_edges.add(edge_key)
+            if u in node_render_pos and v in node_render_pos:
+                river_edges_count += 1
+                ux, uy, uz = node_render_pos[u]
+                vx, vy, vz = node_render_pos[v]
+                river_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
+        elif edge_type == "stream" or is_stream:
+            edge_key = (u, v) if u < v else (v, u)
+            if edge_key in seen_stream_edges:
+                continue
+            seen_stream_edges.add(edge_key)
+            if u in node_render_pos and v in node_render_pos:
+                stream_edges_count += 1
+                ux, uy, uz = node_render_pos[u]
+                vx, vy, vz = node_render_pos[v]
+                stream_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
         elif edge_type == "connector":
             edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_connector_edges:
@@ -208,6 +252,9 @@ def export_3d_interactive_html(
         "colors": vertex_colors,
         "trail_node_vertices": trail_node_vertices,
         "trail_edge_vertices": trail_edge_vertices,
+        "water_node_vertices": water_node_vertices,
+        "river_edge_vertices": river_edge_vertices,
+        "stream_edge_vertices": stream_edge_vertices,
         "connector_edge_vertices": connector_edge_vertices,
         "stats": {
             "node_count": len(nodes),
@@ -215,6 +262,9 @@ def export_3d_interactive_html(
             "edge_count": graph.number_of_edges(),
             "trail_nodes_count": trail_nodes_count,
             "trail_edges_count": trail_edges_count,
+            "water_nodes_count": water_nodes_count,
+            "river_edges_count": river_edges_count,
+            "stream_edges_count": stream_edges_count,
             "connector_edges_count": connector_edges_count,
             "step_meters": round(float(step_meters), 1),
             "min_z": round(float(cz_min), 1),
@@ -414,28 +464,45 @@ def export_3d_interactive_html(
       <span class="stat-val red">{data_payload['stats']['trail_nodes_count']:,}</span>
     </div>
     <div class="stat-row trail-stat">
-      <span>Odcinki szlaków:</span>
+      <span>Odcinki szlaków / mostów:</span>
       <span class="stat-val red">{data_payload['stats']['trail_edges_count']:,}</span>
     </div>
+    <div class="stat-row" style="color: #7dd3fc; font-weight: 500;">
+      <span>Węzły wodne (rzeki/potoki):</span>
+      <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['water_nodes_count']:,}</span>
+    </div>
+    <div class="stat-row" style="color: #7dd3fc;">
+      <span>Odcinki rzek / potoków:</span>
+      <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['river_edges_count']:,} / {data_payload['stats']['stream_edges_count']:,}</span>
+    </div>
     <div class="stat-row">
-      <span>Łączniki szlak–teren:</span>
+      <span>Łączniki z siatką:</span>
       <span class="stat-val" style="color: #fbbf24;">{data_payload['stats']['connector_edges_count']:,}</span>
     </div>
 
     <div class="legend-box">
       <span class="color-dot" style="background: #ff1e42;"></span>
-      <span>Czerwone: Węzły i odcinki szlaków (oryginalne pozycje)</span>
+      <span>Czerwone: Szlaki turystyczne i mosty</span>
+    </div>
+    <div class="legend-box">
+      <span class="color-dot" style="background: #0284c7;"></span>
+      <span>Ciemnoniebieskie: Rzeki i zbiorniki (nieprzekraczalne)</span>
+    </div>
+    <div class="legend-box">
+      <span class="color-dot" style="background: #38bdf8;"></span>
+      <span>Jasnoniebieskie: Potoki górskie (is_stream)</span>
     </div>
     <div class="legend-box">
       <span class="color-dot" style="background: #f59e0b;"></span>
-      <span>Bursztynowe: Łączniki szlak–siatka terenu</span>
+      <span>Bursztynowe: Łączniki z siatką terenu</span>
     </div>
 
     <div class="separator"></div>
 
     <button class="btn btn-danger" id="toggle-trails">Ukryj linie szlaków (Czerwone)</button>
-    <button class="btn btn-secondary" id="toggle-trail-nodes">Ukryj węzły szlaków (Czerwone)</button>
-    <button class="btn btn-secondary" id="toggle-connectors">Pokaż łączniki szlak–siatka</button>
+    <button class="btn" id="toggle-water" style="background: #0369a1;">Ukryj rzeki i potoki (Niebieskie)</button>
+    <button class="btn btn-secondary" id="toggle-trail-nodes">Ukryj węzły szlaków i wód</button>
+    <button class="btn btn-secondary" id="toggle-connectors">Pokaż łączniki z siatką</button>
     <button class="btn" id="toggle-wireframe">Przełącz siatkę terenu (Wireframe)</button>
   </div>
 
@@ -506,7 +573,7 @@ def export_3d_interactive_html(
     terrainMesh.receiveShadow = true;
     scene.add(terrainMesh);
 
-    // 5. Wyraziste, ostre linie szlaków turystycznych (czerwień)
+    // 5. Wyraziste, ostre linie szlaków turystycznych i mostów (czerwień)
     let trailLinesMesh = null;
     if (data.trail_edge_vertices && data.trail_edge_vertices.length > 0) {{
       const trailLinesGeom = new THREE.BufferGeometry();
@@ -521,7 +588,38 @@ def export_3d_interactive_html(
       scene.add(trailLinesMesh);
     }}
 
-    // 6. Czerwone węzły szlaków na oryginalnych współrzędnych (drobne, ostre punkty widoczne z bliska)
+    // 5b. Rzeki i zbiorniki wodne (wyrazisty głęboki błękit)
+    let riverLinesMesh = null;
+    if (data.river_edge_vertices && data.river_edge_vertices.length > 0) {{
+      const riverGeom = new THREE.BufferGeometry();
+      riverGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.river_edge_vertices, 3));
+      const riverMat = new THREE.LineBasicMaterial({{
+        color: 0x0284c7,
+        linewidth: 2,
+        transparent: false,
+        depthTest: true
+      }});
+      riverLinesMesh = new THREE.LineSegments(riverGeom, riverMat);
+      scene.add(riverLinesMesh);
+    }}
+
+    // 5c. Potoki górskie (jasnoniebieski)
+    let streamLinesMesh = null;
+    if (data.stream_edge_vertices && data.stream_edge_vertices.length > 0) {{
+      const streamGeom = new THREE.BufferGeometry();
+      streamGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.stream_edge_vertices, 3));
+      const streamMat = new THREE.LineBasicMaterial({{
+        color: 0x38bdf8,
+        linewidth: 1,
+        transparent: true,
+        opacity: 0.9,
+        depthTest: true
+      }});
+      streamLinesMesh = new THREE.LineSegments(streamGeom, streamMat);
+      scene.add(streamLinesMesh);
+    }}
+
+    // 6. Czerwone węzły szlaków na oryginalnych współrzędnych
     let trailPointsMesh = null;
     if (data.trail_node_vertices && data.trail_node_vertices.length > 0) {{
       const trailPointsGeom = new THREE.BufferGeometry();
@@ -538,7 +636,24 @@ def export_3d_interactive_html(
       scene.add(trailPointsMesh);
     }}
 
-    // 7. Krawędzie łącznikowe między węzłami szlaków a najbliższymi węzłami siatki terenu (domyślnie ukryte)
+    // 6b. Niebieskie węzły wodne na oryginalnych współrzędnych
+    let waterPointsMesh = null;
+    if (data.water_node_vertices && data.water_node_vertices.length > 0) {{
+      const waterPointsGeom = new THREE.BufferGeometry();
+      waterPointsGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.water_node_vertices, 3));
+      const waterPointsMat = new THREE.PointsMaterial({{
+        size: 0.30,
+        color: 0x38bdf8,
+        sizeAttenuation: true,
+        transparent: true,
+        opacity: 0.85
+      }});
+      waterPointsMesh = new THREE.Points(waterPointsGeom, waterPointsMat);
+      waterPointsMesh.visible = true;
+      scene.add(waterPointsMesh);
+    }}
+
+    // 7. Krawędzie łącznikowe z siatką terenu (domyślnie ukryte)
     let connectorLinesMesh = null;
     if (data.connector_edge_vertices && data.connector_edge_vertices.length > 0) {{
       const connGeom = new THREE.BufferGeometry();
@@ -565,25 +680,39 @@ def export_3d_interactive_html(
       }});
     }}
 
-    // 9. Przełączanie widoczności węzłów szlaków
+    // 8b. Przełączanie widoczności rzek i potoków
+    let waterVisible = true;
+    const btnToggleWater = document.getElementById('toggle-water');
+    if (btnToggleWater) {{
+      btnToggleWater.addEventListener('click', () => {{
+        waterVisible = !waterVisible;
+        if (riverLinesMesh) riverLinesMesh.visible = waterVisible;
+        if (streamLinesMesh) streamLinesMesh.visible = waterVisible;
+        if (waterPointsMesh) waterPointsMesh.visible = waterVisible && trailNodesVisible;
+        btnToggleWater.innerText = waterVisible ? "Ukryj rzeki i potoki (Niebieskie)" : "Pokaż rzeki i potoki (Niebieskie)";
+      }});
+    }}
+
+    // 9. Przełączanie widoczności węzłów szlaków i wód
     let trailNodesVisible = true;
     const btnToggleNodes = document.getElementById('toggle-trail-nodes');
     if (btnToggleNodes) {{
       btnToggleNodes.addEventListener('click', () => {{
         trailNodesVisible = !trailNodesVisible;
         if (trailPointsMesh) trailPointsMesh.visible = trailNodesVisible;
-        btnToggleNodes.innerText = trailNodesVisible ? "Ukryj węzły szlaków (Czerwone)" : "Pokaż węzły szlaków (Czerwone)";
+        if (waterPointsMesh) waterPointsMesh.visible = trailNodesVisible && waterVisible;
+        btnToggleNodes.innerText = trailNodesVisible ? "Ukryj węzły szlaków i wód" : "Pokaż węzły szlaków i wód";
       }});
     }}
 
-    // 10. Przełączanie widoczności krawędzi łącznikowych szlak–siatka
+    // 10. Przełączanie widoczności krawędzi łącznikowych
     let connectorsVisible = false;
     const btnToggleConnectors = document.getElementById('toggle-connectors');
     if (btnToggleConnectors) {{
       btnToggleConnectors.addEventListener('click', () => {{
         connectorsVisible = !connectorsVisible;
         if (connectorLinesMesh) connectorLinesMesh.visible = connectorsVisible;
-        btnToggleConnectors.innerText = connectorsVisible ? "Ukryj łączniki szlak–siatka" : "Pokaż łączniki szlak–siatka";
+        btnToggleConnectors.innerText = connectorsVisible ? "Ukryj łączniki z siatką" : "Pokaż łączniki z siatką";
       }});
     }}
 
@@ -616,8 +745,9 @@ def export_3d_interactive_html(
         f.write(html_content)
 
     print(f" -> Zapisano interaktywny model 3D (HTML/WebGL) w: {output_html_path}")
-    if trail_nodes_count > 0 or trail_edges_count > 0:
+    if trail_nodes_count > 0 or trail_edges_count > 0 or water_nodes_count > 0:
         print(
-            f"    * Zaznaczono szlaki na oryginalnych pozycjach: {trail_edges_count:,} odcinków, "
-            f"{trail_nodes_count:,} węzłów (łączników z siatką: {connector_edges_count:,})."
+            f"    * Szlaki (czerwone): {trail_edges_count:,} odcinków, {trail_nodes_count:,} węzłów | "
+            f"Wody (niebieskie): {river_edges_count:,} rzek/zb., {stream_edges_count:,} potoków, {water_nodes_count:,} węzłów | "
+            f"Łączniki: {connector_edges_count:,}."
         )

@@ -18,6 +18,7 @@ import networkx as nx
 import geopandas as gpd
 import shapely.geometry as geom
 import shapely.prepared
+from shapely import STRtree, points as shp_points, linestrings as shp_linestrings
 from pyproj import Transformer
 
 try:
@@ -105,14 +106,33 @@ class TerrainGraphMapper:
         return prep_buffered
 
     @staticmethod
+    def _compute_water_proximity_array(dists: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Wylicza wektorowo water_proximity(d) oraz near_water(d) zgodnie ze wzorem:
+          - d <= 50 m:         water_proximity = 1.0, near_water = True
+          - 50 m < d <= 250 m: water_proximity = exp(-(d - 50) / 100), near_water = False
+          - d > 250 m:         water_proximity = 0.0, near_water = False
+        """
+        prox = np.zeros_like(dists, dtype=np.float64)
+        near_mask = dists <= 50.0
+        mid_mask = (dists > 50.0) & (dists <= 250.0)
+        prox[near_mask] = 1.0
+        prox[mid_mask] = np.round(np.exp(-(dists[mid_mask] - 50.0) / 100.0), 4)
+        return prox, near_mask
+
+    @staticmethod
     def _compute_edge_attributes(
         u_node: Dict[str, Any],
         v_node: Dict[str, Any],
         on_path: bool,
         friction: float,
-        edge_type: str
+        edge_type: str,
+        is_stream: bool = False,
+        near_water: bool = False,
+        water_proximity: float = 0.0,
+        is_passable: bool = True
     ) -> Dict[str, Any]:
-        """Wylicza fizyczne atrybuty krawędzi (odległości 2D/3D, nachylenie, prędkość Toblera, czas przejścia)."""
+        """Wylicza fizyczne atrybuty krawędzi (odległości 2D/3D, nachylenie, prędkość Toblera, czas przejścia, woda)."""
         dx = v_node["x_metric"] - u_node["x_metric"]
         dy = v_node["y_metric"] - u_node["y_metric"]
         dist_2d = math.hypot(dx, dy)
@@ -159,6 +179,10 @@ class TerrainGraphMapper:
             "speed_kmh": round(speed_kmh, 2),
             "travel_time_min": round(travel_time_min, 4),
             "weight": round(travel_time_min, 4),
+            "is_stream": bool(is_stream),
+            "near_water": bool(near_water),
+            "water_proximity": float(water_proximity),
+            "is_passable": bool(is_passable),
         }
 
     def _sample_trail_elevations(
@@ -311,6 +335,668 @@ class TerrainGraphMapper:
         )
         return filtered_nodes, filtered_edges
 
+    @staticmethod
+    def _extract_geometries(geom_obj: Any) -> Tuple[List[geom.LineString], List[geom.Polygon], List[geom.Point]]:
+        """Rozpakowuje dowolną geometrię Shapely (w tym Multi* i GeometryCollection) na linie, poligony i punkty."""
+        lines: List[geom.LineString] = []
+        polys: List[geom.Polygon] = []
+        pts: List[geom.Point] = []
+        if geom_obj is None or geom_obj.is_empty:
+            return lines, polys, pts
+        gtype = geom_obj.geom_type
+        if gtype == "LineString":
+            if len(geom_obj.coords) >= 2:
+                lines.append(geom_obj)
+        elif gtype == "MultiLineString":
+            for sub in geom_obj.geoms:
+                if len(sub.coords) >= 2:
+                    lines.append(sub)
+        elif gtype == "Polygon":
+            if geom_obj.area > 0:
+                polys.append(geom_obj)
+            if len(geom_obj.exterior.coords) >= 2:
+                lines.append(geom.LineString(geom_obj.exterior.coords))
+        elif gtype == "MultiPolygon":
+            for sub in geom_obj.geoms:
+                if sub.area > 0:
+                    polys.append(sub)
+                if len(sub.exterior.coords) >= 2:
+                    lines.append(geom.LineString(sub.exterior.coords))
+        elif gtype == "Point":
+            pts.append(geom_obj)
+        elif gtype == "MultiPoint":
+            pts.extend(list(geom_obj.geoms))
+        elif gtype == "GeometryCollection":
+            for sub in geom_obj.geoms:
+                sl, sp, spt = TerrainGraphMapper._extract_geometries(sub)
+                lines.extend(sl)
+                polys.extend(sp)
+                pts.extend(spt)
+        return lines, polys, pts
+
+    def _integrate_water_layer(
+        self,
+        G: nx.DiGraph,
+        water_path: str,
+        terrain_node_ids: List[str],
+        terrain_coords_arr: np.ndarray,
+        terrain_zs_arr: np.ndarray,
+        terrain_kdtree: cKDTree,
+        grid_bbox: geom.base.BaseGeometry,
+        step_meters: float,
+        off_trail_friction: float,
+        trail_friction: float,
+        dem_raster_path: Optional[str],
+        water_connect_k: int = 4,
+        trail_connect_k: int = 4,
+        water_simplify_tolerance: float = 25.0
+    ) -> Dict[str, int]:
+        """
+        Integruje warstwę hydrograficzną i mostową z grafem:
+        1. Dodaje potoki (stream), rzeki (river), zbiorniki wodne (water_body) oraz mosty/brody (bridge)
+           jako osobne węzły na ich oryginalnych pozycjach.
+        2. Usuwa krawędzie ruchu (terrain / connector / przecinające stream) przechodzące przez
+           nieprzekraczalne rzeki i zbiorniki wodne (poza szlakami i mostami/brodami).
+        3. Wylicza dla wszystkich węzłów i krawędzi w grafie:
+           is_stream, near_water oraz water_proximity(d) na podstawie odległości prostopadłej d.
+        """
+        stats = {
+            "stream_nodes": 0,
+            "river_nodes": 0,
+            "water_body_nodes": 0,
+            "bridge_nodes": 0,
+            "stream_edges": 0,
+            "river_edges": 0,
+            "water_body_edges": 0,
+            "bridge_edges": 0,
+            "water_connectors": 0,
+            "removed_barrier_edges": 0,
+            "removed_stream_crossing_edges": 0,
+        }
+
+        print(f"[*] Integracja sieci rzecznej, potoków, zbiorników i mostów z pliku: {water_path}...")
+        gdf_w = gpd.read_file(water_path)
+        if gdf_w.empty:
+            print("    [!] Plik danych wodnych jest pusty.")
+            return stats
+
+        if gdf_w.crs is None or gdf_w.crs.to_string() != self.metric_crs:
+            gdf_w = gdf_w.to_crs(self.metric_crs)
+
+        gdf_clipped = gdf_w.clip(grid_bbox)
+        if gdf_clipped.empty:
+            print("    [!] Brak obiektów wodnych wewnątrz granic siatki terenu.")
+            return stats
+
+        seg_limit = step_meters * 1.5
+
+        def expand_line_coords(line_obj: geom.LineString) -> List[Tuple[float, float]]:
+            if water_simplify_tolerance and water_simplify_tolerance > 0.0:
+                line_use = line_obj.simplify(water_simplify_tolerance, preserve_topology=True)
+            else:
+                line_use = line_obj
+            raw_c = list(line_use.coords)
+            if len(raw_c) < 2:
+                return []
+            out_c: List[Tuple[float, float]] = [(float(raw_c[0][0]), float(raw_c[0][1]))]
+            for c1, c2 in zip(raw_c[:-1], raw_c[1:]):
+                x1, y1 = float(c1[0]), float(c1[1])
+                x2, y2 = float(c2[0]), float(c2[1])
+                slen = math.hypot(x2 - x1, y2 - y1)
+                if seg_limit > 0 and slen > seg_limit:
+                    nsub = int(math.ceil(slen / seg_limit))
+                    for s_i in range(1, nsub):
+                        fr = s_i / nsub
+                        out_c.append((x1 + fr * (x2 - x1), y1 + fr * (y2 - y1)))
+                out_c.append((x2, y2))
+            return out_c
+
+        # Zbiory geometrii do indeksów przestrzennych (bariery, potoki oraz bliskość wody)
+        barrier_geoms: List[Any] = []
+        stream_geoms: List[Any] = []
+        water_body_polys: List[geom.Polygon] = []
+        proximity_geoms: List[Any] = []
+
+        # Rejestry węzłów dodawanych na oryginalnych pozycjach
+        # (node_id, x_m, y_m, node_type, water_type, on_path, is_stream, is_passable)
+        new_nodes_meta: List[Tuple[str, float, float, str, str, bool, bool, bool]] = []
+
+        stream_coord_map: Dict[Tuple[float, float], str] = {}
+        river_coord_map: Dict[Tuple[float, float], str] = {}
+        wbody_coord_map: Dict[Tuple[float, float], str] = {}
+        bridge_coord_map: Dict[Tuple[float, float], str] = {}
+
+        stream_edge_pairs = set()
+        river_edge_pairs = set()
+        wbody_edge_pairs = set()
+        bridge_edge_pairs = set()
+        bridge_endpoint_ids = set()
+        ford_point_ids = set()
+
+        def register_node(
+            cmap: Dict[Tuple[float, float], str],
+            prefix: str,
+            x_v: float,
+            y_v: float,
+            ntype: str,
+            wtype: str,
+            on_p: bool,
+            is_str: bool,
+            passable: bool
+        ) -> str:
+            key = (round(x_v, 1), round(y_v, 1))
+            nid = cmap.get(key)
+            if nid is None:
+                nid = f"{prefix}_{len(cmap)}"
+                cmap[key] = nid
+                new_nodes_meta.append((nid, x_v, y_v, ntype, wtype, on_p, is_str, passable))
+            return nid
+
+        raw_bridges: List[Any] = []
+
+        for _, row in gdf_clipped.iterrows():
+            cat = str(row.get("category", "stream"))
+            g_obj = row.geometry
+            if g_obj is None or g_obj.is_empty:
+                continue
+
+            if cat == "bridge":
+                raw_bridges.append(g_obj)
+                continue
+
+            lines, polys, _ = self._extract_geometries(g_obj)
+
+            if cat == "stream":
+                for ln in lines:
+                    stream_geoms.append(ln)
+                    proximity_geoms.append(ln)
+                    coords_exp = expand_line_coords(ln)
+                    chain: List[str] = []
+                    for px, py in coords_exp:
+                        nid = register_node(stream_coord_map, "W_S", px, py, "water", "stream", False, True, True)
+                        if not chain or chain[-1] != nid:
+                            chain.append(nid)
+                    for u_id, v_id in zip(chain[:-1], chain[1:]):
+                        pair = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                        stream_edge_pairs.add(pair)
+
+            elif cat == "river":
+                for ln in lines:
+                    barrier_geoms.append(ln)
+                    proximity_geoms.append(ln)
+                    coords_exp = expand_line_coords(ln)
+                    chain = []
+                    for px, py in coords_exp:
+                        nid = register_node(river_coord_map, "W_R", px, py, "water", "river", False, False, False)
+                        if not chain or chain[-1] != nid:
+                            chain.append(nid)
+                    for u_id, v_id in zip(chain[:-1], chain[1:]):
+                        pair = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                        river_edge_pairs.add(pair)
+
+            elif cat == "water_body":
+                for pl in polys:
+                    barrier_geoms.append(pl)
+                    water_body_polys.append(pl)
+                    proximity_geoms.append(pl)
+                for ln in lines:
+                    if not polys:
+                        barrier_geoms.append(ln)
+                        proximity_geoms.append(ln)
+                    coords_exp = expand_line_coords(ln)
+                    chain = []
+                    for px, py in coords_exp:
+                        nid = register_node(wbody_coord_map, "W_L", px, py, "water", "water_body", False, False, False)
+                        if not chain or chain[-1] != nid:
+                            chain.append(nid)
+                    for u_id, v_id in zip(chain[:-1], chain[1:]):
+                        pair = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                        wbody_edge_pairs.add(pair)
+
+        # Wybór wyłącznie mostów i brodów przechodzących nad nieprzekraczalnymi rzekami / zbiornikami
+        if raw_bridges and barrier_geoms:
+            barrier_tree_for_bridges = STRtree(barrier_geoms)
+            for b_geom in raw_bridges:
+                hits = barrier_tree_for_bridges.query_nearest(b_geom, max_distance=25.0, all_matches=False)
+                if len(hits) == 0:
+                    continue
+                b_lines, _, b_pts = self._extract_geometries(b_geom)
+                for ln in b_lines:
+                    raw_c = list(ln.coords)
+                    chain = []
+                    for px, py in raw_c:
+                        nid = register_node(bridge_coord_map, "B", float(px), float(py), "bridge", "", True, False, True)
+                        if not chain or chain[-1] != nid:
+                            chain.append(nid)
+                    if len(chain) >= 2:
+                        bridge_endpoint_ids.add(chain[0])
+                        bridge_endpoint_ids.add(chain[-1])
+                        for u_id, v_id in zip(chain[:-1], chain[1:]):
+                            pair = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                            bridge_edge_pairs.add(pair)
+                for pt in b_pts:
+                    nid = register_node(bridge_coord_map, "B", float(pt.x), float(pt.y), "bridge", "", True, False, True)
+                    ford_point_ids.add(nid)
+
+        stats["stream_nodes"] = len(stream_coord_map)
+        stats["river_nodes"] = len(river_coord_map)
+        stats["water_body_nodes"] = len(wbody_coord_map)
+        stats["bridge_nodes"] = len(bridge_coord_map)
+
+        # Wektorowe wyznaczenie współrzędnych geograficznych oraz wysokości DEM dla wszystkich nowych węzłów
+        if new_nodes_meta:
+            wx_arr = np.array([item[1] for item in new_nodes_meta], dtype=np.float64)
+            wy_arr = np.array([item[2] for item in new_nodes_meta], dtype=np.float64)
+            wlons_raw, wlats_raw = self.transformer_to_wgs84.transform(wx_arr, wy_arr)
+            wlons = np.asarray(wlons_raw, dtype=np.float64)
+            wlats = np.asarray(wlats_raw, dtype=np.float64)
+
+            wz_arr = self._sample_trail_elevations(
+                xs_metric=wx_arr,
+                ys_metric=wy_arr,
+                lons=wlons,
+                lats=wlats,
+                terrain_kdtree=terrain_kdtree,
+                terrain_zs=terrain_zs_arr,
+                dem_raster_path=dem_raster_path
+            )
+
+            for idx_w, (nid, x_m, y_m, ntype, wtype, on_p, is_str, passable) in enumerate(new_nodes_meta):
+                is_water_node = (ntype == "water")
+                G.add_node(
+                    nid,
+                    x=round(float(wlons[idx_w]), 6),
+                    y=round(float(wlats[idx_w]), 6),
+                    z=float(wz_arr[idx_w]),
+                    x_metric=round(float(x_m), 2),
+                    y_metric=round(float(y_m), 2),
+                    grid_i=-1,
+                    grid_j=-1,
+                    on_path=bool(on_p),
+                    node_type=ntype,
+                    water_type=wtype,
+                    is_stream=bool(is_str),
+                    near_water=bool(is_water_node),
+                    water_proximity=1.0 if is_water_node else 0.0,
+                    is_passable=bool(passable),
+                )
+
+            # 1. Krawędzie potoków (przechodnie, is_stream=True)
+            for u_id, v_id in stream_edge_pairs:
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                G.add_edge(
+                    u_id, v_id,
+                    **self._compute_edge_attributes(
+                        un, vn, on_path=False, friction=off_trail_friction, edge_type="stream",
+                        is_stream=True, near_water=True, water_proximity=1.0, is_passable=True
+                    )
+                )
+                G.add_edge(
+                    v_id, u_id,
+                    **self._compute_edge_attributes(
+                        vn, un, on_path=False, friction=off_trail_friction, edge_type="stream",
+                        is_stream=True, near_water=True, water_proximity=1.0, is_passable=True
+                    )
+                )
+                stats["stream_edges"] += 2
+
+            # 2. Krawędzie rzek i obrysów zbiorników wodnych (wizualne/geometryczne w grafie, is_passable=False, bez łączników!)
+            for u_id, v_id in river_edge_pairs:
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                G.add_edge(
+                    u_id, v_id,
+                    **self._compute_edge_attributes(
+                        un, vn, on_path=False, friction=off_trail_friction, edge_type="river",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                    )
+                )
+                G.add_edge(
+                    v_id, u_id,
+                    **self._compute_edge_attributes(
+                        vn, un, on_path=False, friction=off_trail_friction, edge_type="river",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                    )
+                )
+                stats["river_edges"] += 2
+
+            for u_id, v_id in wbody_edge_pairs:
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                G.add_edge(
+                    u_id, v_id,
+                    **self._compute_edge_attributes(
+                        un, vn, on_path=False, friction=off_trail_friction, edge_type="water_body",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                    )
+                )
+                G.add_edge(
+                    v_id, u_id,
+                    **self._compute_edge_attributes(
+                        vn, un, on_path=False, friction=off_trail_friction, edge_type="water_body",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=False
+                    )
+                )
+                stats["water_body_edges"] += 2
+
+            # 3. Krawędzie mostów (przechodnie nad rzekami, edge_type="bridge", on_path=True)
+            for u_id, v_id in bridge_edge_pairs:
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                G.add_edge(
+                    u_id, v_id,
+                    **self._compute_edge_attributes(
+                        un, vn, on_path=True, friction=trail_friction, edge_type="bridge",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=True
+                    )
+                )
+                G.add_edge(
+                    v_id, u_id,
+                    **self._compute_edge_attributes(
+                        vn, un, on_path=True, friction=trail_friction, edge_type="bridge",
+                        is_stream=False, near_water=True, water_proximity=1.0, is_passable=True
+                    )
+                )
+                stats["bridge_edges"] += 2
+
+            # 4. Łączniki potoków (k najbliższych węzłów siatki) oraz przyczółków mostów/brodów
+            max_conn_dist = step_meters * 1.55
+            stream_ids = list(stream_coord_map.values())
+            if stream_ids and water_connect_k > 0:
+                k_w = max(1, min(int(water_connect_k), len(terrain_node_ids)))
+                s_xy = np.array([[G.nodes[sid]["x_metric"], G.nodes[sid]["y_metric"]] for sid in stream_ids], dtype=np.float64)
+                s_dists, s_idxs = terrain_kdtree.query(s_xy, k=k_w)
+                if k_w == 1:
+                    s_dists = s_dists[:, np.newaxis]
+                    s_idxs = s_idxs[:, np.newaxis]
+
+                for idx_s, sid in enumerate(stream_ids):
+                    s_node = G.nodes[sid]
+                    for rank in range(k_w):
+                        d_val = float(s_dists[idx_s, rank])
+                        if rank > 0 and d_val > max_conn_dist:
+                            continue
+                        g_nid = terrain_node_ids[int(s_idxs[idx_s, rank])]
+                        g_node = G.nodes[g_nid]
+                        G.add_edge(
+                            sid, g_nid,
+                            **self._compute_edge_attributes(
+                                s_node, g_node, on_path=False, friction=off_trail_friction, edge_type="connector"
+                            )
+                        )
+                        G.add_edge(
+                            g_nid, sid,
+                            **self._compute_edge_attributes(
+                                g_node, s_node, on_path=False, friction=off_trail_friction, edge_type="connector"
+                            )
+                        )
+                        stats["water_connectors"] += 2
+
+            # Przyczółki mostów liniowych -> connector (zostaną przefiltrowane przez barierę rzeki, więc połączą tylko własny brzeg)
+            if bridge_endpoint_ids:
+                b_ids = sorted(bridge_endpoint_ids)
+                k_b = max(1, min(int(trail_connect_k), len(terrain_node_ids)))
+                b_xy = np.array([[G.nodes[bid]["x_metric"], G.nodes[bid]["y_metric"]] for bid in b_ids], dtype=np.float64)
+                b_dists, b_idxs = terrain_kdtree.query(b_xy, k=k_b)
+                if k_b == 1:
+                    b_dists = b_dists[:, np.newaxis]
+                    b_idxs = b_idxs[:, np.newaxis]
+                for idx_b, bid in enumerate(b_ids):
+                    b_node = G.nodes[bid]
+                    for rank in range(k_b):
+                        if rank > 0 and float(b_dists[idx_b, rank]) > max_conn_dist:
+                            continue
+                        g_nid = terrain_node_ids[int(b_idxs[idx_b, rank])]
+                        g_node = G.nodes[g_nid]
+                        G.add_edge(
+                            bid, g_nid,
+                            **self._compute_edge_attributes(
+                                b_node, g_node, on_path=False, friction=off_trail_friction, edge_type="connector"
+                            )
+                        )
+                        G.add_edge(
+                            g_nid, bid,
+                            **self._compute_edge_attributes(
+                                g_node, b_node, on_path=False, friction=off_trail_friction, edge_type="connector"
+                            )
+                        )
+                        stats["water_connectors"] += 2
+
+            # Brody punktowe -> przechodnie krawędzie typu bridge do najbliższych węzłów po obu stronach
+            if ford_point_ids:
+                f_ids = sorted(ford_point_ids)
+                k_f = max(1, min(int(trail_connect_k), len(terrain_node_ids)))
+                f_xy = np.array([[G.nodes[fid]["x_metric"], G.nodes[fid]["y_metric"]] for fid in f_ids], dtype=np.float64)
+                f_dists, f_idxs = terrain_kdtree.query(f_xy, k=k_f)
+                if k_f == 1:
+                    f_dists = f_dists[:, np.newaxis]
+                    f_idxs = f_idxs[:, np.newaxis]
+                for idx_f, fid in enumerate(f_ids):
+                    f_node = G.nodes[fid]
+                    for rank in range(k_f):
+                        if rank > 0 and float(f_dists[idx_f, rank]) > max_conn_dist:
+                            continue
+                        g_nid = terrain_node_ids[int(f_idxs[idx_f, rank])]
+                        g_node = G.nodes[g_nid]
+                        G.add_edge(
+                            fid, g_nid,
+                            **self._compute_edge_attributes(
+                                f_node, g_node, on_path=True, friction=off_trail_friction, edge_type="bridge"
+                            )
+                        )
+                        G.add_edge(
+                            g_nid, fid,
+                            **self._compute_edge_attributes(
+                                g_node, f_node, on_path=True, friction=off_trail_friction, edge_type="bridge"
+                            )
+                        )
+                        stats["bridge_edges"] += 2
+
+        # 5. Fizyczne usunięcie krawędzi ruchu przecinających nieprzekraczalne rzeki i zbiorniki wodne
+        if barrier_geoms:
+            barrier_tree = STRtree(barrier_geoms)
+            edges_to_remove = set()
+
+            # 5a. Węzły leżące wewnątrz poligonów zbiorników wodnych
+            if water_body_polys:
+                poly_tree = STRtree(water_body_polys)
+                walkable_nids = [
+                    nid for nid, nd in G.nodes(data=True)
+                    if nd.get("node_type") in ("terrain", "stream", "water") and nd.get("is_passable", True)
+                ]
+                if walkable_nids:
+                    wn_pts = shp_points(
+                        [G.nodes[n]["x_metric"] for n in walkable_nids],
+                        [G.nodes[n]["y_metric"] for n in walkable_nids]
+                    )
+                    hit_n_idx, _ = poly_tree.query(wn_pts, predicate="within")
+                    for hi in np.unique(hit_n_idx):
+                        submerged_nid = walkable_nids[int(hi)]
+                        for succ in list(G.successors(submerged_nid)):
+                            edges_to_remove.add((submerged_nid, succ))
+                        for pred in list(G.predecessors(submerged_nid)):
+                            edges_to_remove.add((pred, submerged_nid))
+
+            # 5b. Szybki pre-filtr węzłów w pobliżu barier (<= 2 * step_meters), a następnie dokładny test przecięcia odcinków
+            all_nids = list(G.nodes())
+            all_nx = np.array([G.nodes[n]["x_metric"] for n in all_nids], dtype=np.float64)
+            all_ny = np.array([G.nodes[n]["y_metric"] for n in all_nids], dtype=np.float64)
+            near_b_idx, _ = barrier_tree.query_nearest(
+                shp_points(all_nx, all_ny),
+                max_distance=max(step_meters * 2.2, 220.0),
+                all_matches=False
+            )
+            near_barrier_nodes = {all_nids[int(i)] for i in np.unique(near_b_idx)}
+
+            tc_pairs: List[Tuple[str, str]] = []
+            tc_coords: List[List[Tuple[float, float]]] = []
+            st_pairs: List[Tuple[str, str]] = []
+            st_coords: List[List[Tuple[float, float]]] = []
+            seen_cand = set()
+
+            for u_id, v_id, ed in G.edges(data=True):
+                if u_id not in near_barrier_nodes and v_id not in near_barrier_nodes:
+                    continue
+                etype = ed.get("edge_type", "terrain")
+                if etype not in ("terrain", "connector", "stream"):
+                    continue
+                ukey = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                if ukey in seen_cand:
+                    continue
+                seen_cand.add(ukey)
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                seg_c = [(un["x_metric"], un["y_metric"]), (vn["x_metric"], vn["y_metric"])]
+                if etype == "stream":
+                    st_pairs.append(ukey)
+                    st_coords.append(seg_c)
+                else:
+                    tc_pairs.append(ukey)
+                    tc_coords.append(seg_c)
+
+            if tc_pairs:
+                tc_lines = shp_linestrings(tc_coords)
+                hit_tc, _ = barrier_tree.query(tc_lines, predicate="intersects")
+                for hi in np.unique(hit_tc):
+                    a_id, b_id = tc_pairs[int(hi)]
+                    edges_to_remove.add((a_id, b_id))
+                    edges_to_remove.add((b_id, a_id))
+
+            if st_pairs:
+                st_lines = shp_linestrings(st_coords)
+                hit_st, _ = barrier_tree.query(st_lines, predicate="crosses")
+                for hi in np.unique(hit_st):
+                    a_id, b_id = st_pairs[int(hi)]
+                    edges_to_remove.add((a_id, b_id))
+                    edges_to_remove.add((b_id, a_id))
+
+            for a_id, b_id in edges_to_remove:
+                if G.has_edge(a_id, b_id):
+                    G.remove_edge(a_id, b_id)
+                    stats["removed_barrier_edges"] += 1
+
+            print(
+                f"    -> Bariery rzeczne i zbiorniki: usunięto {stats['removed_barrier_edges']:,} "
+                f"krawędzi przechodzących przez rzeki/jeziora (przejścia tylko przez mosty, brody i szlaki)."
+            )
+
+        # 5c. Usunięcie krawędzi terenowych (i łączników szlaków) przecinających potoki,
+        #     aby każde przekroczenie potoku poza szlakiem przechodziło przez węzły potoku (is_stream=True).
+        if stream_geoms:
+            stream_tree = STRtree(stream_geoms)
+            all_nids_s = list(G.nodes())
+            all_sx = np.array([G.nodes[n]["x_metric"] for n in all_nids_s], dtype=np.float64)
+            all_sy = np.array([G.nodes[n]["y_metric"] for n in all_nids_s], dtype=np.float64)
+            near_s_idx, _ = stream_tree.query_nearest(
+                shp_points(all_sx, all_sy),
+                max_distance=max(step_meters * 2.2, 220.0),
+                all_matches=False
+            )
+            near_stream_nodes = {all_nids_s[int(i)] for i in np.unique(near_s_idx)}
+
+            sc_pairs: List[Tuple[str, str]] = []
+            sc_coords: List[List[Tuple[float, float]]] = []
+            seen_sc = set()
+
+            for u_id, v_id, ed in G.edges(data=True):
+                if u_id not in near_stream_nodes and v_id not in near_stream_nodes:
+                    continue
+                etype = ed.get("edge_type", "terrain")
+                if etype == "terrain":
+                    pass
+                elif etype == "connector":
+                    # Zachowujemy łączniki wychodzące z samych potoków i mostów
+                    if G.nodes[u_id].get("node_type") in ("water", "bridge") or G.nodes[v_id].get("node_type") in ("water", "bridge"):
+                        continue
+                else:
+                    continue
+
+                ukey = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                if ukey in seen_sc:
+                    continue
+                seen_sc.add(ukey)
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                sc_pairs.append(ukey)
+                sc_coords.append([(un["x_metric"], un["y_metric"]), (vn["x_metric"], vn["y_metric"])])
+
+            if sc_pairs:
+                sc_lines = shp_linestrings(sc_coords)
+                hit_sc, _ = stream_tree.query(sc_lines, predicate="intersects")
+                for hi in np.unique(hit_sc):
+                    a_id, b_id = sc_pairs[int(hi)]
+                    if G.has_edge(a_id, b_id):
+                        G.remove_edge(a_id, b_id)
+                        stats["removed_stream_crossing_edges"] += 1
+                    if G.has_edge(b_id, a_id):
+                        G.remove_edge(b_id, a_id)
+                        stats["removed_stream_crossing_edges"] += 1
+
+            print(
+                f"    -> Przekroczenia potoków: usunięto {stats['removed_stream_crossing_edges']:,} "
+                f"krawędzi przecinających potoki (wymuszone przejście przez węzły potoków is_stream=True)."
+            )
+
+        # 6. Wyliczenie near_water oraz water_proximity(d) dla wszystkich węzłów i krawędzi (odległość prostopadła d)
+        if proximity_geoms:
+            prox_tree = STRtree(proximity_geoms)
+
+            # 6a. Węzły niebędące samą wodą
+            target_nids = [nid for nid, nd in G.nodes(data=True) if nd.get("node_type") != "water"]
+            if target_nids:
+                qx = np.array([G.nodes[n]["x_metric"] for n in target_nids], dtype=np.float64)
+                qy = np.array([G.nodes[n]["y_metric"] for n in target_nids], dtype=np.float64)
+                m_pairs, m_dists = prox_tree.query_nearest(
+                    shp_points(qx, qy), max_distance=250.0, return_distance=True, all_matches=False
+                )
+                q_indices = m_pairs[0]
+                if len(q_indices) > 0:
+                    prox_vals, near_vals = self._compute_water_proximity_array(m_dists)
+                    for k_i in range(len(q_indices)):
+                        nid = target_nids[int(q_indices[k_i])]
+                        G.nodes[nid]["water_proximity"] = float(prox_vals[k_i])
+                        G.nodes[nid]["near_water"] = bool(near_vals[k_i])
+
+            # 6b. Krawędzie niebędące ciekami wodnymi (odległość prostopadła od środka krawędzi)
+            edge_pairs_prox: List[Tuple[str, str]] = []
+            mid_x_list: List[float] = []
+            mid_y_list: List[float] = []
+            seen_ep = set()
+
+            for u_id, v_id, ed in G.edges(data=True):
+                if ed.get("edge_type") in ("stream", "river", "water_body"):
+                    continue
+                ukey = (u_id, v_id) if u_id < v_id else (v_id, u_id)
+                if ukey in seen_ep:
+                    continue
+                seen_ep.add(ukey)
+                un, vn = G.nodes[u_id], G.nodes[v_id]
+                edge_pairs_prox.append(ukey)
+                mid_x_list.append(0.5 * (un["x_metric"] + vn["x_metric"]))
+                mid_y_list.append(0.5 * (un["y_metric"] + vn["y_metric"]))
+
+            if edge_pairs_prox:
+                em_pairs, em_dists = prox_tree.query_nearest(
+                    shp_points(np.asarray(mid_x_list, dtype=np.float64), np.asarray(mid_y_list, dtype=np.float64)),
+                    max_distance=250.0,
+                    return_distance=True,
+                    all_matches=False
+                )
+                eq_indices = em_pairs[0]
+                if len(eq_indices) > 0:
+                    eprox_vals, enear_vals = self._compute_water_proximity_array(em_dists)
+                    for k_i in range(len(eq_indices)):
+                        a_id, b_id = edge_pairs_prox[int(eq_indices[k_i])]
+                        pval = float(eprox_vals[k_i])
+                        nval = bool(enear_vals[k_i])
+                        if G.has_edge(a_id, b_id):
+                            G[a_id][b_id]["water_proximity"] = pval
+                            G[a_id][b_id]["near_water"] = nval
+                        if G.has_edge(b_id, a_id):
+                            G[b_id][a_id]["water_proximity"] = pval
+                            G[b_id][a_id]["near_water"] = nval
+
+        near_nodes_total = sum(1 for _, nd in G.nodes(data=True) if nd.get("near_water"))
+        print(
+            f"    -> Obliczono water_proximity i near_water: {near_nodes_total:,} węzłów w bezpośrednim sąsiedztwie wody (<= 50 m)."
+        )
+        return stats
+
     def build_network_graph(
         self,
         grid_points: List[Dict[str, Any]],
@@ -321,10 +1007,13 @@ class TerrainGraphMapper:
         trail_friction: float = 1.0,
         dem_raster_path: Optional[str] = None,
         trail_connect_k: int = 4,
-        trail_simplify_tolerance: float = 0.0,
+        trail_simplify_tolerance: float = 15.0,
         max_trail_segment_meters: Optional[float] = None,
         filter_isolated_trails: bool = True,
-        min_border_trail_meters: float = 500.0
+        min_border_trail_meters: float = 500.0,
+        water_path: Optional[str] = None,
+        water_connect_k: int = 4,
+        water_simplify_tolerance: float = 25.0
     ) -> nx.DiGraph:
         """
         Buduje dwuwarstwowy skierowany graf topograficzny:
@@ -379,7 +1068,12 @@ class TerrainGraphMapper:
                 grid_i=int(pt["grid_i"]),
                 grid_j=int(pt["grid_j"]),
                 on_path=False,
-                node_type="terrain"
+                node_type="terrain",
+                water_type="",
+                is_stream=False,
+                near_water=False,
+                water_proximity=0.0,
+                is_passable=True,
             )
 
         # 8 kierunków sąsiedztwa w regularnej siatce terenu
@@ -437,7 +1131,7 @@ class TerrainGraphMapper:
                         else gdf_clipped.geometry
                     )
 
-                    seg_limit = max_trail_segment_meters if max_trail_segment_meters is not None else step_meters
+                    seg_limit = max_trail_segment_meters if max_trail_segment_meters is not None else (step_meters * 1.5)
 
                     trail_coord_to_id: Dict[Tuple[float, float], str] = {}
                     trail_nodes_meta: List[Tuple[str, float, float]] = []
@@ -535,7 +1229,12 @@ class TerrainGraphMapper:
                                 grid_i=-1,
                                 grid_j=-1,
                                 on_path=True,
-                                node_type="trail"
+                                node_type="trail",
+                                water_type="",
+                                is_stream=False,
+                                near_water=False,
+                                water_proximity=0.0,
+                                is_passable=True,
                             )
 
                         # 2. Dodanie dwukierunkowych krawędzi wzdłuż szlaków
@@ -587,17 +1286,52 @@ class TerrainGraphMapper:
                                 )
                                 connector_edges_count += 2
 
+        # Integracja rzek, potoków, zbiorników wodnych, mostów oraz atrybutów bliskości wody
+        water_stats = None
+        if water_path and Path(water_path).is_file() and terrain_node_ids:
+            t_coords_arr = np.asarray(terrain_coords_list, dtype=np.float64)
+            t_zs_arr = np.asarray(terrain_zs_list, dtype=np.float64)
+            w_min_xm, w_min_ym = float(t_coords_arr[:, 0].min()), float(t_coords_arr[:, 1].min())
+            w_max_xm, w_max_ym = float(t_coords_arr[:, 0].max()), float(t_coords_arr[:, 1].max())
+            w_bbox = geom.box(w_min_xm, w_min_ym, w_max_xm, w_max_ym)
+            w_kdtree = cKDTree(t_coords_arr)
+            water_stats = self._integrate_water_layer(
+                G=G,
+                water_path=water_path,
+                terrain_node_ids=terrain_node_ids,
+                terrain_coords_arr=t_coords_arr,
+                terrain_zs_arr=t_zs_arr,
+                terrain_kdtree=w_kdtree,
+                grid_bbox=w_bbox,
+                step_meters=step_meters,
+                off_trail_friction=off_trail_friction,
+                trail_friction=trail_friction,
+                dem_raster_path=dem_raster_path,
+                water_connect_k=water_connect_k,
+                trail_connect_k=trail_connect_k,
+                water_simplify_tolerance=water_simplify_tolerance,
+            )
+
         G.graph["trail_connect_k"] = int(trail_connect_k)
+        G.graph["water_connect_k"] = int(water_connect_k)
         G.graph["trail_integration_mode"] = "exact_nodes"
 
         print(f" -> Utworzono graf: {G.number_of_nodes():,} węzłów oraz {G.number_of_edges():,} krawędzi.")
         print(f"    * Węzły siatki terenu:                {len(terrain_node_ids):,}")
         if trails_path and Path(trails_path).is_file():
             print(f"    * Węzły szlaków (oryginalne pozycje): {trail_nodes_count:,}")
-            print(f"    * Krawędzie siatki terenu:            {terrain_edges_count:,}")
             print(f"    * Krawędzie szlaków (opór {trail_friction}x):      {trail_edges_count:,}")
-            print(f"    * Krawędzie łącznikowe (k={trail_connect_k}):         {connector_edges_count:,}")
-            print(f"    * Opór poza szlakiem / na łącznikach: {off_trail_friction}x wolniej")
+        if water_stats is not None:
+            print(
+                f"    * Węzły wodne i mostowe:              potoki={water_stats['stream_nodes']:,}, "
+                f"rzeki={water_stats['river_nodes']:,}, zbiorniki={water_stats['water_body_nodes']:,}, "
+                f"mosty={water_stats['bridge_nodes']:,}"
+            )
+            print(
+                f"    * Krawędzie wodne i mostowe:          potoki={water_stats['stream_edges']:,}, "
+                f"rzeki={water_stats['river_edges']:,}, zbiorniki={water_stats['water_body_edges']:,}, "
+                f"mosty={water_stats['bridge_edges']:,}"
+            )
 
         return G
 
@@ -626,6 +1360,15 @@ class TerrainGraphMapper:
 
         G = nx.read_graphml(str(in_file))
 
+        def _parse_bool(val: Any, default: bool = False) -> bool:
+            if val is None:
+                return default
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.lower() in ("true", "1")
+            return bool(val)
+
         for node_id, data in G.nodes(data=True):
             data["x"] = float(data["x"])
             data["y"] = float(data["y"])
@@ -638,13 +1381,14 @@ class TerrainGraphMapper:
                 data["grid_i"] = int(data["grid_i"])
             if "grid_j" in data:
                 data["grid_j"] = int(data["grid_j"])
-            raw_on_path = data.get("on_path", data.get("is_trail", False))
-            if isinstance(raw_on_path, str):
-                data["on_path"] = raw_on_path.lower() in ["true", "1"]
-            else:
-                data["on_path"] = bool(raw_on_path)
+            data["on_path"] = _parse_bool(data.get("on_path", data.get("is_trail", False)), False)
             if "node_type" not in data:
                 data["node_type"] = "trail" if data["on_path"] else "terrain"
+            data["water_type"] = str(data.get("water_type", ""))
+            data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
+            data["near_water"] = _parse_bool(data.get("near_water", False), False)
+            data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            data["is_passable"] = _parse_bool(data.get("is_passable", True), True)
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
@@ -653,11 +1397,7 @@ class TerrainGraphMapper:
             data["slope_degrees"] = float(data.get("slope_degrees", 0.0))
             data["slope_ratio"] = float(data.get("slope_ratio", 0.0))
             data["grade_pct"] = float(data.get("grade_pct", 0.0))
-            raw_edge_on_path = data.get("on_path", data.get("is_trail", False))
-            if isinstance(raw_edge_on_path, str):
-                data["on_path"] = raw_edge_on_path.lower() in ["true", "1"]
-            else:
-                data["on_path"] = bool(raw_edge_on_path)
+            data["on_path"] = _parse_bool(data.get("on_path", data.get("is_trail", False)), False)
             if "edge_type" not in data:
                 data["edge_type"] = "trail" if data["on_path"] else "terrain"
             if "eta_roughness" in data:
@@ -672,6 +1412,10 @@ class TerrainGraphMapper:
             data["speed_kmh"] = float(data.get("speed_kmh", 4.0))
             data["travel_time_min"] = float(data.get("travel_time_min", 0.0))
             data["weight"] = float(data.get("weight", data["travel_time_min"]))
+            data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
+            data["near_water"] = _parse_bool(data.get("near_water", False), False)
+            data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            data["is_passable"] = _parse_bool(data.get("is_passable", True), True)
 
         if "step_meters" in G.graph:
             try:
@@ -679,11 +1423,13 @@ class TerrainGraphMapper:
             except (ValueError, TypeError):
                 pass
 
-        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("on_path"))
-        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "trail" or d.get("on_path"))
+        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "trail" or d.get("on_path"))
+        water_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "water")
+        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "trail")
+        water_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") in ("stream", "river", "water_body"))
         connector_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "connector")
         print(
-            f"[*] Wczytano graf: {G.number_of_nodes():,} węzłów (szlaki: {trail_nodes:,}), "
-            f"{G.number_of_edges():,} krawędzi (szlaki: {trail_edges:,}, łączniki: {connector_edges:,}) z: {in_file}"
+            f"[*] Wczytano graf: {G.number_of_nodes():,} węzłów (szlaki: {trail_nodes:,}, wody: {water_nodes:,}), "
+            f"{G.number_of_edges():,} krawędzi (szlaki: {trail_edges:,}, wody: {water_edges:,}, łączniki: {connector_edges:,}) z: {in_file}"
         )
         return G

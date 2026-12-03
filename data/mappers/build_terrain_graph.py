@@ -37,6 +37,24 @@ def main():
         help="Ścieżka do pliku GeoJSON ze szlakami (domyślnie: data/trails/gorce_trails.geojson)"
     )
     parser.add_argument(
+        "--water-file",
+        type=str,
+        default=None,
+        help="Ścieżka do pliku GeoJSON z rzekami/potokami/mostami (domyślnie: data/water/gorce_water.geojson)"
+    )
+    parser.add_argument(
+        "--water-connect-k",
+        type=int,
+        default=4,
+        help="Liczba najbliższych węzłów siatki łączonych z każdym punktem potoku (domyślnie: 4)"
+    )
+    parser.add_argument(
+        "--water-simplify",
+        type=float,
+        default=25.0,
+        help="Tolerancja uproszczenia geometrii cieków wodnych w metrach (domyślnie: 25.0; 0.0 = wszystkie punkty)"
+    )
+    parser.add_argument(
         "--dem-file",
         type=str,
         default=None,
@@ -51,8 +69,8 @@ def main():
     parser.add_argument(
         "--trail-simplify",
         type=float,
-        default=0.0,
-        help="Opcjonalna tolerancja uproszczenia geometrii szlaków w metrach (domyślnie: 0.0 = wszystkie oryginalne punkty)"
+        default=15.0,
+        help="Tolerancja uproszczenia geometrii szlaków w metrach (domyślnie: 15.0; 0.0 = wszystkie oryginalne punkty)"
     )
     parser.add_argument(
         "--keep-isolated-trails",
@@ -83,17 +101,20 @@ def main():
 
     points_path = Path(args.points_file) if args.points_file else PROJECT_ROOT / "data" / "dem" / "terrain_points.json"
     trails_path = Path(args.trails_file) if args.trails_file else PROJECT_ROOT / "data" / "trails" / "gorce_trails.geojson"
+    water_path = Path(args.water_file) if args.water_file else PROJECT_ROOT / "data" / "water" / "gorce_water.geojson"
     output_graph_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
 
     print("=" * 80)
-    print(" BUDOWA GRAFU TERENU ZE SZLAKAMI (MAPPER - 100% OFFLINE)")
+    print(" BUDOWA GRAFU TERENU ZE SZLAKAMI I WODAMI (MAPPER - 100% OFFLINE)")
     print("=" * 80)
     print(f" Plik wejściowy z punktami:  {points_path}")
     print(f" Plik wejściowy szlaków:     {trails_path}")
+    print(f" Plik wejściowy wód:         {water_path}")
     print(f" Plik docelowy grafu:        {output_graph_path}")
     print(f" Tryb szlaków:               oryginalne węzły + łączniki do {args.trail_connect_k} najbliższych węzłów siatki")
+    print(f" Tryb wód:                   oryginalne węzły + łączniki potoków (k={args.water_connect_k}) + nieprzekraczalne rzeki")
     print(f" Filtrowanie odizolowanych:  {'NIE (zachowaj wszystkie)' if args.keep_isolated_trails else f'TAK (główna sieć + brzegowe >= {args.min_border_trail_length:.0f} m)'}")
-    print(f" Uproszczenie szlaków:       {args.trail_simplify} m")
+    print(f" Uproszczenie szlaków / wód: {args.trail_simplify} m / {args.water_simplify} m")
     print(f" Opór poza szlakiem:         {args.off_trail_friction}x")
     print("=" * 80)
 
@@ -112,12 +133,21 @@ def main():
         print("    Aby uwzględnić szlaki turystyczne, uruchom najpierw:")
         print("    -> python data/downloaders/download_trails_data.py\n")
 
+    water_file_arg = None
+    if water_path.is_file():
+        water_file_arg = str(water_path)
+    else:
+        print(f"\n[!] Nie odnaleziono pliku danych wodnych: {water_path}")
+        print("    Graf zostanie utworzony bez rzek/potoków (is_stream=False, near_water=False, water_proximity=0.0).")
+        print("    Aby uwzględnić wody i mosty, uruchom najpierw:")
+        print("    -> python data/downloaders/download_water_data.py\n")
+
     mapper = TerrainGraphMapper(metric_crs="EPSG:2180")
 
     # 1. Odczyt punktów
     points, metadata = mapper.load_terrain_points(str(points_path))
 
-    # 2. Budowa topologii z węzłami szlaków na oryginalnych pozycjach i oporem terenu
+    # 2. Budowa topologii z węzłami szlaków, wód, mostów i oporem terenu
     G = mapper.build_network_graph(
         points,
         metadata=metadata,
@@ -127,7 +157,10 @@ def main():
         trail_connect_k=args.trail_connect_k,
         trail_simplify_tolerance=args.trail_simplify,
         filter_isolated_trails=not args.keep_isolated_trails,
-        min_border_trail_meters=args.min_border_trail_length
+        min_border_trail_meters=args.min_border_trail_length,
+        water_path=water_file_arg,
+        water_connect_k=args.water_connect_k,
+        water_simplify_tolerance=args.water_simplify
     )
 
     # 3. Zapis do GraphML
@@ -139,10 +172,16 @@ def main():
     elevations = [d["z"] for _, d in nodes]
     slopes = [d["slope_degrees"] for _, _, d in edges]
     dists_3d = [d["distance_3d"] for _, _, d in edges]
-    terrain_nodes = sum(1 for _, d in nodes if d.get("node_type", "terrain") != "trail")
-    trail_nodes = sum(1 for _, d in nodes if d.get("on_path"))
+    terrain_nodes = sum(1 for _, d in nodes if d.get("node_type", "terrain") == "terrain")
+    trail_nodes = sum(1 for _, d in nodes if d.get("node_type") == "trail")
+    water_nodes = sum(1 for _, d in nodes if d.get("node_type") == "water")
+    bridge_nodes = sum(1 for _, d in nodes if d.get("node_type") == "bridge")
+    near_water_nodes = sum(1 for _, d in nodes if d.get("near_water"))
     terrain_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "terrain")
-    trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail" or d.get("on_path"))
+    trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail")
+    stream_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "stream")
+    river_edges = sum(1 for _, _, d in edges if d.get("edge_type") in ("river", "water_body"))
+    bridge_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "bridge")
     connector_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "connector")
     travel_times = [d.get("travel_time_min", 0.0) for _, _, d in edges]
 
@@ -152,10 +191,16 @@ def main():
     print(f" Liczba węzłów ogółem:              {len(nodes):,}")
     print(f"  * Węzły siatki terenu:            {terrain_nodes:,}")
     print(f"  * Węzły szlaków (oryginalne):     {trail_nodes:,}")
+    print(f"  * Węzły wodne (potoki/rzeki/zb.): {water_nodes:,}")
+    print(f"  * Węzły mostów / brodów:          {bridge_nodes:,}")
+    print(f"  * Węzły blisko wody (<= 50 m):    {near_water_nodes:,}")
     print(f" Liczba krawędzi ogółem:            {len(edges):,}")
     print(f"  * Krawędzie siatki terenu:        {terrain_edges:,}")
     print(f"  * Krawędzie szlaków:              {trail_edges:,}")
-    print(f"  * Krawędzie łącznikowe (k={args.trail_connect_k}):     {connector_edges:,}")
+    print(f"  * Krawędzie potoków (is_stream):  {stream_edges:,}")
+    print(f"  * Krawędzie rzek / zbiorników:    {river_edges:,}")
+    print(f"  * Krawędzie mostów / brodów:      {bridge_edges:,}")
+    print(f"  * Krawędzie łącznikowe:           {connector_edges:,}")
     print(f" Średnia łączność węzła:            {len(edges)/len(nodes):.2f} krawędzi/węzeł")
     print(f" Zakres wysokości terenu n.p.m.:    min = {min(elevations):.1f} m, max = {max(elevations):.1f} m")
     print(f" Różnica wysokości (deniwelacja):   {max(elevations) - min(elevations):.1f} m")
@@ -165,7 +210,7 @@ def main():
     if travel_times:
         print(f" Średni czas pokonania krawędzi:    {sum(travel_times)/len(travel_times):.2f} min")
     print(f"\n Plik grafu zapisany w: {output_graph_path}")
-    print(" Następny krok: uruchom wizualizację mapy 3D (szlaki zaznaczone na czerwono):")
+    print(" Następny krok: uruchom wizualizację mapy 3D (szlaki na czerwono, wody na niebiesko):")
     print(" -> python data/visualizers/visualize_terrain_3d.py")
     print("=" * 80)
 
