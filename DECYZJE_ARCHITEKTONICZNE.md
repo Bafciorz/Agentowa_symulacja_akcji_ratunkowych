@@ -81,6 +81,14 @@ Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium
     gdzie $R_{\text{detect}}$ wynosi `250 m` (widoczność $\ge 50\text{ m}$) lub `100 m` (mgła/noc $< 50\text{ m}$), z probabilistycznym testem `POD` (`base_pod = 0.85` skalowanym widocznością i szorstkością terenu).
   * `choose_search_step` wybiera kolejne węzły dla patrolu, preferując nieodwiedzonych sąsiadów, zejście w dół dolin, cieki wodne i bliskość LKP.
   * Pola `Incident.lost_person` oraz `Incident.report_delay_min` przygotowano pod integrację z `Rescuer._mission_lifecycle` (`RescuerState.SEARCHING`), która stanowi kolejny krok wdrożenia.
+* **Taktyki poszukiwawcze GOPR / WiSAR (`src/sar/search_tactics.py` – Wzorzec Strategii `AbstractSearchTactic`):**
+  * Kolejne grupy ratownicze zadysponowane do zdarzenia `SEARCH` otrzymują komplementarne taktyki zamiast dublować tę samą trasę:
+    1. **Hasty Search (`TrailHastySearchTactic`):** szybkie sprawdzenie głównych szlaków i rozwidleń (`on_path == True`) wychodzących z LKP.
+    2. **Drainage / Stream Search (`DrainageSearchTactic`):** zejście od LKP po spadku terenu (`elevation_change < 0`) do cieków wodnych (`is_stream` / `near_water`) i przeszukanie koryta potoku w dół doliny.
+    3. **Sector / Expanding Ring Sweep (`SectorSweepTactic`):** podział obszaru wokół LKP na sektory kątowe i pierścienie odległości Koestera (`0–500 m`, `500–1000 m`, `1000–2000 m`).
+    4. **Bayesian POA Search (`BayesianPOASearchTactic`):** estymacja mapy gęstości POA z szybkich próbek Monte Carlo `LPBLostPersonSimulator` oraz aktualizacja Bayesa po pustym przejściu: $\text{POA}_{\text{new}} = \text{POA}_{\text{old}} \cdot (1 - \text{POD})$.
+* **Chodzenie ratowników w grupach / patrolach (`min_group_size`):**
+  * Konfigurowalny parametr `min_group_size` (np. `2` dla zasady BHP dwójek ratowniczych w górach/poszukiwaniach): dyspozytor preferuje kompletowanie patrolu z tej samej bazy, para może poruszać się wspólnie jednym quadem, a przy marszu pieszym tempo grupy dostosowuje się do najwolniejszego członka zespołu.
 
 ---
 
