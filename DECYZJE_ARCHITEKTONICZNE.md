@@ -87,8 +87,13 @@ Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium
     2. **Drainage / Stream Search (`DrainageSearchTactic`):** zejście od LKP po spadku terenu (`elevation_change < 0`) do cieków wodnych (`is_stream` / `near_water`) i przeszukanie koryta potoku w dół doliny.
     3. **Sector / Expanding Ring Sweep (`SectorSweepTactic`):** podział obszaru wokół LKP na sektory kątowe i pierścienie odległości Koestera (`0–500 m`, `500–1000 m`, `1000–2000 m`).
     4. **Bayesian POA Search (`BayesianPOASearchTactic`):** estymacja mapy gęstości POA z szybkich próbek Monte Carlo `LPBLostPersonSimulator` oraz aktualizacja Bayesa po pustym przejściu: $\text{POA}_{\text{new}} = \text{POA}_{\text{old}} \cdot (1 - \text{POD})$.
-* **Chodzenie ratowników w grupach / patrolach (`min_group_size`):**
-  * Konfigurowalny parametr `min_group_size` (np. `2` dla zasady BHP dwójek ratowniczych w górach/poszukiwaniach): dyspozytor preferuje kompletowanie patrolu z tej samej bazy, para może poruszać się wspólnie jednym quadem, a przy marszu pieszym tempo grupy dostosowuje się do najwolniejszego członka zespołu.
+* **Chodzenie ratowników w grupach / patrolach (`src/core/patrol.py`: `PatrolPolicy`, `PatrolGroup`):**
+  * Oparte na rzeczywistych procedurach **Grupy Podhalańskiej GOPR**:
+    1. **Dwójka ratownicza (`min_patrol_size = 2`, `allow_solo_departure = False`):** ratownicy nie wychodzą w góry w pojedynkę (asekuracja i BHP); przy wywłaszczaniu Triage dyspozytor nie rozrywa pary, tylko przekierowuje całą spójną grupę.
+    2. **Szybka Trójka Poszukiwawcza STP (`search_team_size = 3`):** opracowana przez Grupę Podhalańską GOPR metoda przeszukiwania sektorów (1 nawigator GPS + 2 ratowników bocznych co 10–15 m $\to$ mnożnik detekcji `search_pod_multiplier = 1.30x`).
+    3. **Zespół transportowy / noszowy (`stretcher_team_size = 4`, konfigurowalny):** minimum operacyjne do znoszenia poszkodowanego w noszach koszowych (80–120 kg) w terenie górskim.
+    4. **Spójność patrolu:** preferowanie kompletowania zespołu z jednej bazy, wspólna zbiórka w bazie przy udziale ochotnika (`sync_group_departure = True`) oraz wspólne tempo marszu najwolniejszego członka zespołu (`sync_group_speed = True`).
+  * **Quady tymczasowo wyłączone z głównego zakresu (`disable_quads = True` w profilach pieszych):** kod garażu w `RescueBase` pozostaje zachowany dla kompatybilności wstecznej, ale główne eksperymenty i optymalizacja baz pracują w czystym modelu pieszym (uproszczenie A\* i łatwiejsza walidacja czasami pieszymi z GOPR).
 
 ---
 

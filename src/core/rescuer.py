@@ -10,6 +10,7 @@ from src.routing.routing_interface import AbstractRoutingService
 
 if TYPE_CHECKING:
     from src.core.base import RescueBase
+    from src.core.patrol import PatrolGroup
 
 
 class RescuerState(enum.Enum):
@@ -49,22 +50,28 @@ class Rescuer:
         self.speed_factor = speed_factor
         self.quad_speed_factor = quad_speed_factor
         self.is_volunteer = is_volunteer
+        self.disable_quads: bool = False
         self._using_base_quad: bool = False
         self._carrying_stretcher: bool = False
         self._carrying_aed: bool = False
 
         self.state: RescuerState = RescuerState.IDLE
         self.current_incident: Incident | None = None
+        self.patrol_group: Optional["PatrolGroup"] = None
         self.process: simpy.Process | None = None
         # Pozycja pośrednia na krawędzi (u, v, ułamek_postępu_od_u_do_v) po przerwaniu marszu
         self._mid_edge: tuple[Any, Any, float] | None = None
         self._remaining_mobilization: float = 0.0
+        self._forced_mobilization_delay: Optional[float] = None
+        self._needs_mobilization: bool = False
 
         self.dispatcher: Any = None
 
     @property
     def is_using_quad(self) -> bool:
         """Czy ratownik porusza się obecnie quadem (przydzielonym z garażu bazy lub na stałe)."""
+        if self.disable_quads:
+            return False
         return self._using_base_quad or (self.speed_factor >= self.quad_speed_factor - 1e-6)
 
     @property
@@ -79,9 +86,15 @@ class Rescuer:
 
     @property
     def effective_speed_factor(self) -> float:
-        """Bieżący mnożnik prędkości uwzględniający ewentualne pobranie quada z bazy."""
-        if self._using_base_quad:
+        """
+        Bieżący mnożnik prędkości uwzględniający:
+        - ewentualne pobranie quada z bazy (gdy quady nie są wyłączone),
+        - zsynchronizowane tempo marszu zwartej grupy ratowniczej (najwolniejszy członek patrolu).
+        """
+        if not self.disable_quads and self._using_base_quad:
             return max(self.speed_factor, self.quad_speed_factor)
+        if self.patrol_group is not None and self.patrol_group.sync_speed:
+            return self.patrol_group.group_speed_factor
         return self.speed_factor
 
     def _can_use_quad_for(self, destination: Any) -> bool:
@@ -138,7 +151,8 @@ class Rescuer:
             return
 
         if (
-            not self.is_using_quad
+            not self.disable_quads
+            and not self.is_using_quad
             and self._can_use_quad_for(incident.target_node)
             and self.base.checkout_quad()
         ):
@@ -200,33 +214,44 @@ class Rescuer:
         except (KeyError, ValueError):
             return forward_time
 
-    def estimate_eta(self, destination: Any) -> float:
+    def estimate_eta(
+        self,
+        destination: Any,
+        speed_override: Optional[float] = None,
+        extra_mob_delay: float = 0.0,
+    ) -> float:
         """
         Szacuje rzeczywisty czas dotarcia (ETA) ratownika do zadanego węzła z uwzględnieniem:
         - ewentualnego położenia pomiędzy węzłami (po wcześniejszym przerwaniu marszu),
-        - czasu mobilizacji ochotnika,
-        - dostępnego wolnego quada w garażu bazy macierzystej.
+        - czasu mobilizacji ochotnika (lub zbiórki grupy w bazie),
+        - dostępnego wolnego quada w garażu bazy macierzystej (jeśli quady są włączone).
         """
-        mob_delay = 0.0
+        mob_delay = float(extra_mob_delay)
         if self.state == RescuerState.MOBILIZING:
-            mob_delay = self._remaining_mobilization
+            mob_delay = max(mob_delay, self._remaining_mobilization)
         elif self.is_volunteer and self.state == RescuerState.IDLE and self.current_node == self.base_node:
-            mob_delay = 5.0
+            mob_delay = max(mob_delay, 5.0)
 
         can_take_garage_quad = (
-            self.state == RescuerState.IDLE
+            not self.disable_quads
+            and speed_override is None
+            and self.state == RescuerState.IDLE
             and self.current_node == self.base_node
             and self._mid_edge is None
             and self.base is not None
             and self.base.available_quads > 0
             and self._can_use_quad_for(destination)
         )
-        est_speed = (
-            max(self.speed_factor, self.quad_speed_factor)
-            if can_take_garage_quad
-            else self.effective_speed_factor
-        )
-        est_quad = can_take_garage_quad or self.is_using_quad
+        if speed_override is not None:
+            est_speed = float(speed_override)
+            est_quad = False
+        else:
+            est_speed = (
+                max(self.speed_factor, self.quad_speed_factor)
+                if can_take_garage_quad
+                else self.effective_speed_factor
+            )
+            est_quad = can_take_garage_quad or self.is_using_quad
 
         if self._mid_edge is None:
             return mob_delay + self.routing_service.get_travel_time(
@@ -245,15 +270,22 @@ class Rescuer:
         )
         return mob_delay + min(via_v, via_u)
 
-    def assign_incident (self, incident: Incident) -> simpy.Process:
+    def assign_incident(
+        self,
+        incident: Incident,
+        mobilization_delay: Optional[float] = None,
+    ) -> simpy.Process:
         """
-        przypisanie incydentu
-        :param incident:
-        :return: simpy.Process
+        Przypisanie incydentu ratownikowi (opcjonalnie ze zsynchronizowanym czasem zbiórki grupy w bazie).
         """
         self.current_incident = incident
         if self.agent_id not in incident.assigned_rescuers:
             incident.assigned_rescuers.append(self.agent_id)
+
+        if self.state == RescuerState.IDLE and self.current_node == self.base_node and self._mid_edge is None:
+            self._needs_mobilization = True
+            if mobilization_delay is not None:
+                self._forced_mobilization_delay = float(mobilization_delay)
 
         if self.process is None or not self.process.is_alive:
             self.process = self.env.process(self._mission_lifecycle())
@@ -366,27 +398,43 @@ class Rescuer:
         """
         Cykl życia pojedynczej misji ratunkowej w czasie SimPy.
         """
-        # 1. MOBILIZACJA: jeśli to ochotnik wzywany z bazy/domu (odporna na przerwania Triage)
-        if self.is_volunteer and self.current_node == self.base_node and self._mid_edge is None:
-            self.state = RescuerState.MOBILIZING
-            self._remaining_mobilization = 5.0
-            print(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja (5 min)...")
-            while self._remaining_mobilization > 1e-9:
-                t0 = self.env.now
-                try:
-                    yield self.env.timeout(self._remaining_mobilization)
-                    self._remaining_mobilization = 0.0
-                except simpy.Interrupt as inter:
-                    elapsed = self.env.now - t0
-                    self._remaining_mobilization = max(0.0, self._remaining_mobilization - elapsed)
-                    print(
-                        f"[{self.env.now:.1f} min] {self.agent_id}: Przekierowanie w trakcie mobilizacji! ({inter.cause})"
-                    )
-                    if self.current_incident is None:
-                        break
-
-        # 2. EN_ROUTE: Marsz do poszkodowanego
+        # 1. Pętla wyjść i powrotów do bazy
         while True:
+            # Mobilizacja ochotnika lub wspólna zbiórka patrolu w bazie (odporna na przerwania Triage)
+            if (
+                self.current_incident is not None
+                and self._needs_mobilization
+                and self.current_node == self.base_node
+                and self._mid_edge is None
+            ):
+                self._needs_mobilization = False
+                mob_delay = (
+                    self._forced_mobilization_delay
+                    if self._forced_mobilization_delay is not None
+                    else (5.0 if self.is_volunteer else 0.0)
+                )
+                self._forced_mobilization_delay = None
+                if mob_delay > 1e-9:
+                    self.state = RescuerState.MOBILIZING
+                    self._remaining_mobilization = mob_delay
+                    if self.is_volunteer:
+                        print(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja ({mob_delay:.1f} min)...")
+                    else:
+                        print(f"[{self.env.now:.1f} min] {self.agent_id}: Zbiórka zespołu w bazie ({mob_delay:.1f} min)...")
+                    while self._remaining_mobilization > 1e-9:
+                        t0 = self.env.now
+                        try:
+                            yield self.env.timeout(self._remaining_mobilization)
+                            self._remaining_mobilization = 0.0
+                        except simpy.Interrupt as inter:
+                            elapsed = self.env.now - t0
+                            self._remaining_mobilization = max(0.0, self._remaining_mobilization - elapsed)
+                            print(
+                                f"[{self.env.now:.1f} min] {self.agent_id}: Przekierowanie w trakcie mobilizacji! ({inter.cause})"
+                            )
+                            if self.current_incident is None:
+                                break
+
             # Jeśli ratownik rusza z bazy -> pobiera wymagany sprzęt z garażu/magazynu stacji
             if self.current_incident is not None:
                 self._checkout_base_equipment(self.current_incident)
@@ -428,11 +476,16 @@ class Rescuer:
                 print(f"[{self.env.now:.1f} min] {self.agent_id}: Wraca do bazy {self.base_node}...")
                 reached_base = yield from self._travel_to(self.base_node)
                 if not reached_base:
+                    # Jeśli dotarł do bazy dokładnie w chwili przerwania, oddaje stary sprzęt przed nowym wyjazdem
+                    if self.current_node == self.base_node and self._mid_edge is None:
+                        self._return_base_equipment()
                     # Jeśli w drodze powrotnej dostał wezwanie -> wraca do pętli wypadku
                     if self.current_incident is not None:
                         continue
-            # 5. IDLE: Ratownik z powrotem w bazie (zwrot sprzętu do garażu/magazynu stacji)
+            # 5. IDLE: Ratownik z powrotem w bazie (zwrot sprzętu i rozwiązanie patrolu)
             self._return_base_equipment()
+            if self.patrol_group is not None:
+                self.patrol_group.remove_member(self)
             self.state = RescuerState.IDLE
             print(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
             # Jeśli coś wpadło do kolejki w ostatniej chwili:

@@ -17,6 +17,7 @@ import simpy
 
 from src.core.base import RescueBase
 from src.core.incident import Incident, Priority
+from src.core.patrol import PatrolPolicy
 from src.core.rescuer import Rescuer
 from src.core.dispatcher import Dispatcher
 from src.core.stochastic_generator import StochasticIncidentGenerator
@@ -375,7 +376,9 @@ def run_simulation_evaluation(
     weather: Optional[WeatherConditions] = None,
     routing_service: Optional[AbstractRoutingService] = None,
     quad_speed_factor: float = 2.6,
-    standard_speed_factor: float = 1.15
+    standard_speed_factor: float = 1.15,
+    patrol_policy: Optional[PatrolPolicy] = None,
+    min_group_size: Optional[int] = None,
 ) -> SimulationResults:
     """
     Uruchamia pełną symulację DES dla zadanej dyslokacji baz/ratowników i zbioru wypadków.
@@ -495,7 +498,13 @@ def run_simulation_evaluation(
                 rescuers.append(r)
                 rescuer_counter += 1
 
-    dispatcher = Dispatcher(env=env, rescuers=rescuers, routing_service=routing)
+    dispatcher = Dispatcher(
+        env=env,
+        rescuers=rescuers,
+        routing_service=routing,
+        patrol_policy=patrol_policy,
+        min_group_size=min_group_size,
+    )
 
     # 4. Proces wprowadzający zdarzenia na osi czasu DES
     def incident_scheduler():
