@@ -23,7 +23,7 @@ from shapely import STRtree, points as shp_points, linestrings as shp_linestring
 from pyproj import Transformer
 
 try:
-    import rasterio
+    import rasterio  # type: ignore[import-not-found, import-untyped]
 except ImportError:
     rasterio = None
 
@@ -301,10 +301,9 @@ class TerrainGraphMapper:
         if np.any(missing_mask):
             k_idw = min(4, len(terrain_zs))
             missing_coords = np.column_stack([xs_metric[missing_mask], ys_metric[missing_mask]])
-            dists, idxs = terrain_kdtree.query(missing_coords, k=k_idw)
-            if k_idw == 1:
-                dists = dists[:, np.newaxis]
-                idxs = idxs[:, np.newaxis]
+            raw_dists, raw_idxs = terrain_kdtree.query(missing_coords, k=k_idw)
+            dists = np.asarray(raw_dists, dtype=np.float64).reshape(-1, k_idw)
+            idxs = np.asarray(raw_idxs, dtype=np.intp).reshape(-1, k_idw)
 
             interp_zs = np.empty(len(missing_coords), dtype=np.float64)
             for idx_row in range(len(missing_coords)):
@@ -750,10 +749,9 @@ class TerrainGraphMapper:
             if stream_ids and water_connect_k > 0:
                 k_w = max(1, min(int(water_connect_k), len(terrain_node_ids)))
                 s_xy = np.array([[G.nodes[sid]["x_metric"], G.nodes[sid]["y_metric"]] for sid in stream_ids], dtype=np.float64)
-                s_dists, s_idxs = terrain_kdtree.query(s_xy, k=k_w)
-                if k_w == 1:
-                    s_dists = s_dists[:, np.newaxis]
-                    s_idxs = s_idxs[:, np.newaxis]
+                raw_s_dists, raw_s_idxs = terrain_kdtree.query(s_xy, k=k_w)
+                s_dists = np.asarray(raw_s_dists, dtype=np.float64).reshape(-1, k_w)
+                s_idxs = np.asarray(raw_s_idxs, dtype=np.intp).reshape(-1, k_w)
 
                 for idx_s, sid in enumerate(stream_ids):
                     s_node = G.nodes[sid]
@@ -782,10 +780,9 @@ class TerrainGraphMapper:
                 b_ids = sorted(bridge_endpoint_ids)
                 k_b = max(1, min(int(trail_connect_k), len(terrain_node_ids)))
                 b_xy = np.array([[G.nodes[bid]["x_metric"], G.nodes[bid]["y_metric"]] for bid in b_ids], dtype=np.float64)
-                b_dists, b_idxs = terrain_kdtree.query(b_xy, k=k_b)
-                if k_b == 1:
-                    b_dists = b_dists[:, np.newaxis]
-                    b_idxs = b_idxs[:, np.newaxis]
+                raw_b_dists, raw_b_idxs = terrain_kdtree.query(b_xy, k=k_b)
+                b_dists = np.asarray(raw_b_dists, dtype=np.float64).reshape(-1, k_b)
+                b_idxs = np.asarray(raw_b_idxs, dtype=np.intp).reshape(-1, k_b)
                 for idx_b, bid in enumerate(b_ids):
                     b_node = G.nodes[bid]
                     for rank in range(k_b):
@@ -812,10 +809,9 @@ class TerrainGraphMapper:
                 f_ids = sorted(ford_point_ids)
                 k_f = max(1, min(int(trail_connect_k), len(terrain_node_ids)))
                 f_xy = np.array([[G.nodes[fid]["x_metric"], G.nodes[fid]["y_metric"]] for fid in f_ids], dtype=np.float64)
-                f_dists, f_idxs = terrain_kdtree.query(f_xy, k=k_f)
-                if k_f == 1:
-                    f_dists = f_dists[:, np.newaxis]
-                    f_idxs = f_idxs[:, np.newaxis]
+                raw_f_dists, raw_f_idxs = terrain_kdtree.query(f_xy, k=k_f)
+                f_dists = np.asarray(raw_f_dists, dtype=np.float64).reshape(-1, k_f)
+                f_idxs = np.asarray(raw_f_idxs, dtype=np.intp).reshape(-1, k_f)
                 for idx_f, fid in enumerate(f_ids):
                     f_node = G.nodes[fid]
                     for rank in range(k_f):
@@ -1305,10 +1301,9 @@ class TerrainGraphMapper:
                         k_eff = max(1, min(int(trail_connect_k), len(terrain_node_ids)))
                         max_connect_dist = step_meters * 1.55
                         trail_xy = np.column_stack([tx_arr, ty_arr])
-                        conn_dists, conn_idxs = terrain_kdtree.query(trail_xy, k=k_eff)
-                        if k_eff == 1:
-                            conn_dists = conn_dists[:, np.newaxis]
-                            conn_idxs = conn_idxs[:, np.newaxis]
+                        raw_conn_dists, raw_conn_idxs = terrain_kdtree.query(trail_xy, k=k_eff)
+                        conn_dists = np.asarray(raw_conn_dists, dtype=np.float64).reshape(-1, k_eff)
+                        conn_idxs = np.asarray(raw_conn_idxs, dtype=np.intp).reshape(-1, k_eff)
 
                         for idx_t, (tid, _, _) in enumerate(trail_nodes_meta):
                             t_node = G.nodes[tid]
