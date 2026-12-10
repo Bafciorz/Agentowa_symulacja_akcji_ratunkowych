@@ -104,6 +104,44 @@ def test_points_and_graph_save_load_lifecycle():
         content = html_file.read_text(encoding="utf-8")
         assert "three.min.js" in content
         assert "Test 3D" in content
+        assert 'id="toggle-quad"' in content
+        assert '"quad_edge_vertices"' in content
+
+
+def test_visualizer_quad_accessible_edges_highlight():
+    G = nx.DiGraph()
+    G.add_node("T0", x=20.0, y=49.5, z=800.0, x_metric=560000.0, y_metric=190000.0, node_type="terrain")
+    G.add_node("T1", x=20.01, y=49.5, z=810.0, x_metric=560100.0, y_metric=190000.0, node_type="terrain")
+    G.add_node("T2", x=20.0, y=49.51, z=860.0, x_metric=560000.0, y_metric=190100.0, node_type="terrain")
+    G.add_node("W0", x=20.01, y=49.51, z=805.0, x_metric=560100.0, y_metric=190100.0, node_type="water")
+
+    # Łagodna krawędź terenowa -> quad_accessible=True (dwukierunkowa, liczona raz)
+    G.add_edge("T0", "T1", edge_type="terrain", distance_2d=100.0, slope_degrees=5.7, quad_accessible=True)
+    G.add_edge("T1", "T0", edge_type="terrain", distance_2d=100.0, slope_degrees=-5.7, quad_accessible=True)
+    # Stroma krawędź terenowa -> quad_accessible=False
+    G.add_edge("T0", "T2", edge_type="terrain", distance_2d=100.0, slope_degrees=31.0, quad_accessible=False)
+    G.add_edge("T2", "T0", edge_type="terrain", distance_2d=100.0, slope_degrees=-31.0, quad_accessible=False)
+    # Krawędź wodna -> quad_accessible=False
+    G.add_edge("T1", "W0", edge_type="stream", is_stream=True, distance_2d=100.0, slope_degrees=2.0, quad_accessible=False)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        html_file = Path(tmpdir) / "quad_test.html"
+        export_3d_interactive_html(G, str(html_file), title="Quad Test")
+        content = html_file.read_text(encoding="utf-8")
+
+        marker = "const data = "
+        start = content.index(marker) + len(marker)
+        end = content.index(";\n", start)
+        payload = json.loads(content[start:end])
+
+        assert payload["stats"]["quad_edges_count"] == 1
+        assert len(payload["quad_edge_vertices"]) == 6
+        assert 'id="toggle-quad"' in content
+        assert "quadLinesMesh" in content
+        assert 'id="btn-toggle-details"' in content
+        assert 'id="panel-details"' in content
+        assert 'id="btn-toggle-terrain-stats"' in content
+        assert 'id="btn-toggle-layer-stats"' in content
 
 
 def test_preset_and_bbox_boundary():

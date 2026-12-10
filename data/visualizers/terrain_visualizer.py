@@ -65,6 +65,22 @@ def export_3d_interactive_html(
             return val.lower() in ["true", "1"]
         return bool(val)
 
+    def _is_quad_accessible(d: dict) -> bool:
+        if "quad_accessible" in d:
+            return _is_truthy(d["quad_accessible"])
+        edge_type = d.get("edge_type")
+        is_stream = _is_truthy(d.get("is_stream", False))
+        if edge_type in ("river", "water_body", "stream") or is_stream:
+            return False
+        is_trail = _is_truthy(d.get("on_path", d.get("is_trail", False)))
+        if edge_type in ("trail", "bridge") or is_trail:
+            return True
+        try:
+            slope_deg = abs(float(d.get("slope_degrees", 0.0)))
+        except (ValueError, TypeError):
+            slope_deg = 0.0
+        return slope_deg <= 15.0
+
     terrain_nodes = [
         (nid, d) for nid, d in nodes
         if d.get("node_type", "terrain") == "terrain"
@@ -200,13 +216,25 @@ def export_3d_interactive_html(
     connector_edges_count = 0
     seen_connector_edges = set()
 
+    quad_edge_vertices = []
+    quad_edges_count = 0
+    seen_quad_edges = set()
+
     for u, v, d in graph.edges(data=True):
         edge_type = d.get("edge_type")
         is_trail = _is_truthy(d.get("on_path", d.get("is_trail", False)))
         is_stream = _is_truthy(d.get("is_stream", False))
+        edge_key = (u, v) if u < v else (v, u)
+
+        if _is_quad_accessible(d) and edge_key not in seen_quad_edges:
+            seen_quad_edges.add(edge_key)
+            if u in node_render_pos and v in node_render_pos:
+                quad_edges_count += 1
+                ux, uy, uz = node_render_pos[u]
+                vx, vy, vz = node_render_pos[v]
+                quad_edge_vertices.extend([ux, round(uy + 0.035, 3), uz, vx, round(vy + 0.035, 3), vz])
 
         if edge_type in ("trail", "bridge") or (edge_type is None and is_trail):
-            edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_trail_edges:
                 continue
             seen_trail_edges.add(edge_key)
@@ -216,7 +244,6 @@ def export_3d_interactive_html(
                 vx, vy, vz = node_render_pos[v]
                 trail_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
         elif edge_type in ("river", "water_body"):
-            edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_river_edges:
                 continue
             seen_river_edges.add(edge_key)
@@ -226,7 +253,6 @@ def export_3d_interactive_html(
                 vx, vy, vz = node_render_pos[v]
                 river_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
         elif edge_type == "stream" or is_stream:
-            edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_stream_edges:
                 continue
             seen_stream_edges.add(edge_key)
@@ -236,7 +262,6 @@ def export_3d_interactive_html(
                 vx, vy, vz = node_render_pos[v]
                 stream_edge_vertices.extend([ux, uy, uz, vx, vy, vz])
         elif edge_type == "connector":
-            edge_key = (u, v) if u < v else (v, u)
             if edge_key in seen_connector_edges:
                 continue
             seen_connector_edges.add(edge_key)
@@ -256,6 +281,7 @@ def export_3d_interactive_html(
         "river_edge_vertices": river_edge_vertices,
         "stream_edge_vertices": stream_edge_vertices,
         "connector_edge_vertices": connector_edge_vertices,
+        "quad_edge_vertices": quad_edge_vertices,
         "stats": {
             "node_count": len(nodes),
             "terrain_nodes_count": len(terrain_nodes),
@@ -266,6 +292,7 @@ def export_3d_interactive_html(
             "river_edges_count": river_edges_count,
             "stream_edges_count": stream_edges_count,
             "connector_edges_count": connector_edges_count,
+            "quad_edges_count": quad_edges_count,
             "step_meters": round(float(step_meters), 1),
             "min_z": round(float(cz_min), 1),
             "max_z": round(float(cz_max), 1),
@@ -320,6 +347,28 @@ def export_3d_interactive_html(
       color: #38bdf8;
       line-height: 1.35;
     }}
+    .header-actions {{
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }}
+    .btn-header {{
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      color: #7dd3fc;
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s;
+      white-space: nowrap;
+    }}
+    .btn-header:hover {{
+      background: rgba(56, 189, 248, 0.28);
+      color: #ffffff;
+      border-color: rgba(56, 189, 248, 0.55);
+    }}
     .btn-close {{
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid rgba(255, 255, 255, 0.15);
@@ -336,6 +385,33 @@ def export_3d_interactive_html(
       background: rgba(239, 68, 68, 0.25);
       color: #fca5a5;
       border-color: rgba(239, 68, 68, 0.4);
+    }}
+    .section-toggle {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      width: 100%;
+      background: none;
+      border: none;
+      padding: 2px 0;
+      margin: 2px 0 4px 0;
+      color: #94a3b8;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      cursor: pointer;
+      transition: color 0.15s;
+    }}
+    .section-toggle:hover {{
+      color: #e2e8f0;
+    }}
+    .section-toggle .chevron {{
+      font-size: 10px;
+      transition: transform 0.15s;
+    }}
+    .section-toggle.collapsed .chevron {{
+      transform: rotate(-90deg);
     }}
     .stat-row {{
       display: flex;
@@ -390,6 +466,20 @@ def export_3d_interactive_html(
       background: rgba(255, 255, 255, 0.20);
       color: #ffffff;
     }}
+    .btn-quad {{
+      background: rgba(217, 70, 239, 0.25);
+      color: #f5d0fe;
+      border: 1px solid rgba(232, 121, 249, 0.45);
+    }}
+    .btn-quad:hover {{
+      background: rgba(217, 70, 239, 0.45);
+      color: #ffffff;
+    }}
+    .btn-quad.active {{
+      background: #c026d3;
+      color: #ffffff;
+      border-color: #e879f9;
+    }}
     #btn-show-panel {{
       display: none;
       position: absolute;
@@ -438,69 +528,96 @@ def export_3d_interactive_html(
   <div id="ui-panel">
     <div class="panel-header">
       <h1>{title}</h1>
-      <button class="btn-close" id="btn-close-panel" title="Schowaj panel">Schowaj</button>
-    </div>
-    <div class="stat-row">
-      <span>Węzły siatki terenu:</span>
-      <span class="stat-val">{data_payload['stats']['terrain_nodes_count']:,}</span>
-    </div>
-    <div class="stat-row">
-      <span>Krawędzie ogółem:</span>
-      <span class="stat-val">{data_payload['stats']['edge_count']:,}</span>
-    </div>
-    <div class="stat-row">
-      <span>Rozdzielczość (krok):</span>
-      <span class="stat-val">{data_payload['stats']['step_meters']} m</span>
-    </div>
-    <div class="stat-row">
-      <span>Wysokość min / max:</span>
-      <span class="stat-val">{data_payload['stats']['min_z']} / {data_payload['stats']['max_z']} m</span>
+      <div class="header-actions">
+        <button class="btn-header" id="btn-toggle-details" title="Ukryj lub pokaż statystyki i legendę">Ukryj dane</button>
+        <button class="btn-close" id="btn-close-panel" title="Schowaj cały panel">Schowaj</button>
+      </div>
     </div>
 
-    <div class="separator"></div>
+    <div id="panel-details">
+      <button class="section-toggle" id="btn-toggle-terrain-stats" type="button">
+        <span>Parametry siatki</span>
+        <span class="chevron">▼</span>
+      </button>
+      <div id="terrain-stats-body">
+        <div class="stat-row">
+          <span>Węzły siatki terenu:</span>
+          <span class="stat-val">{data_payload['stats']['terrain_nodes_count']:,}</span>
+        </div>
+        <div class="stat-row">
+          <span>Krawędzie ogółem:</span>
+          <span class="stat-val">{data_payload['stats']['edge_count']:,}</span>
+        </div>
+        <div class="stat-row">
+          <span>Rozdzielczość (krok):</span>
+          <span class="stat-val">{data_payload['stats']['step_meters']} m</span>
+        </div>
+        <div class="stat-row">
+          <span>Wysokość min / max:</span>
+          <span class="stat-val">{data_payload['stats']['min_z']} / {data_payload['stats']['max_z']} m</span>
+        </div>
+      </div>
 
-    <div class="stat-row trail-stat">
-      <span>Węzły szlaków (oryginalne):</span>
-      <span class="stat-val red">{data_payload['stats']['trail_nodes_count']:,}</span>
-    </div>
-    <div class="stat-row trail-stat">
-      <span>Odcinki szlaków / mostów:</span>
-      <span class="stat-val red">{data_payload['stats']['trail_edges_count']:,}</span>
-    </div>
-    <div class="stat-row" style="color: #7dd3fc; font-weight: 500;">
-      <span>Węzły wodne (rzeki/potoki):</span>
-      <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['water_nodes_count']:,}</span>
-    </div>
-    <div class="stat-row" style="color: #7dd3fc;">
-      <span>Odcinki rzek / potoków:</span>
-      <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['river_edges_count']:,} / {data_payload['stats']['stream_edges_count']:,}</span>
-    </div>
-    <div class="stat-row">
-      <span>Łączniki z siatką:</span>
-      <span class="stat-val" style="color: #fbbf24;">{data_payload['stats']['connector_edges_count']:,}</span>
-    </div>
+      <div class="separator"></div>
 
-    <div class="legend-box">
-      <span class="color-dot" style="background: #ff1e42;"></span>
-      <span>Czerwone: Szlaki turystyczne i mosty</span>
-    </div>
-    <div class="legend-box">
-      <span class="color-dot" style="background: #0284c7;"></span>
-      <span>Ciemnoniebieskie: Rzeki i zbiorniki (nieprzekraczalne)</span>
-    </div>
-    <div class="legend-box">
-      <span class="color-dot" style="background: #38bdf8;"></span>
-      <span>Jasnoniebieskie: Potoki górskie (is_stream)</span>
-    </div>
-    <div class="legend-box">
-      <span class="color-dot" style="background: #f59e0b;"></span>
-      <span>Bursztynowe: Łączniki z siatką terenu</span>
-    </div>
+      <button class="section-toggle" id="btn-toggle-layer-stats" type="button">
+        <span>Warstwy i legenda</span>
+        <span class="chevron">▼</span>
+      </button>
+      <div id="layer-stats-body">
+        <div class="stat-row trail-stat">
+          <span>Węzły szlaków (oryginalne):</span>
+          <span class="stat-val red">{data_payload['stats']['trail_nodes_count']:,}</span>
+        </div>
+        <div class="stat-row trail-stat">
+          <span>Odcinki szlaków / mostów:</span>
+          <span class="stat-val red">{data_payload['stats']['trail_edges_count']:,}</span>
+        </div>
+        <div class="stat-row" style="color: #7dd3fc; font-weight: 500;">
+          <span>Węzły wodne (rzeki/potoki):</span>
+          <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['water_nodes_count']:,}</span>
+        </div>
+        <div class="stat-row" style="color: #7dd3fc;">
+          <span>Odcinki rzek / potoków:</span>
+          <span class="stat-val" style="color: #38bdf8;">{data_payload['stats']['river_edges_count']:,} / {data_payload['stats']['stream_edges_count']:,}</span>
+        </div>
+        <div class="stat-row">
+          <span>Łączniki z siatką:</span>
+          <span class="stat-val" style="color: #fbbf24;">{data_payload['stats']['connector_edges_count']:,}</span>
+        </div>
+        <div class="stat-row" style="color: #f0abfc; font-weight: 500;">
+          <span>Przejezdne dla quada:</span>
+          <span class="stat-val" style="color: #e879f9;">{data_payload['stats']['quad_edges_count']:,}</span>
+        </div>
 
-    <div class="separator"></div>
+        <div class="legend-box">
+          <span class="color-dot" style="background: #ff1e42;"></span>
+          <span>Czerwone: Szlaki turystyczne i mosty</span>
+        </div>
+        <div class="legend-box">
+          <span class="color-dot" style="background: #0284c7;"></span>
+          <span>Ciemnoniebieskie: Rzeki i zbiorniki (nieprzekraczalne)</span>
+        </div>
+        <div class="legend-box">
+          <span class="color-dot" style="background: #38bdf8;"></span>
+          <span>Jasnoniebieskie: Potoki górskie (is_stream)</span>
+        </div>
+        <div class="legend-box">
+          <span class="color-dot" style="background: #f59e0b;"></span>
+          <span>Bursztynowe: Łączniki z siatką terenu</span>
+        </div>
+        <div class="legend-box">
+          <span class="color-dot" style="background: #e879f9;"></span>
+          <span>Fioletowe: Krawędzie przejezdne dla quada</span>
+        </div>
+      </div>
+
+      <div class="separator"></div>
+    </div>
 
     <button class="btn btn-danger" id="toggle-trails">Ukryj linie szlaków (Czerwone)</button>
     <button class="btn" id="toggle-water" style="background: #0369a1;">Ukryj rzeki i potoki (Niebieskie)</button>
+    <button class="btn btn-quad" id="toggle-quad">Podświetl krawędzie dla quada (Fioletowe)</button>
     <button class="btn btn-secondary" id="toggle-trail-nodes">Ukryj węzły szlaków i wód</button>
     <button class="btn btn-secondary" id="toggle-connectors">Pokaż łączniki z siatką</button>
     <button class="btn" id="toggle-wireframe">Przełącz siatkę terenu (Wireframe)</button>
@@ -509,10 +626,12 @@ def export_3d_interactive_html(
   <script>
     const data = {json.dumps(data_payload, separators=(',', ':'))};
 
-    // 1. Obsługa zwijania / rozwijania panelu
+    // 1. Obsługa zwijania / rozwijania panelu oraz sekcji danych
     const panel = document.getElementById('ui-panel');
     const showBtn = document.getElementById('btn-show-panel');
     const closeBtn = document.getElementById('btn-close-panel');
+    const detailsBox = document.getElementById('panel-details');
+    const toggleDetailsBtn = document.getElementById('btn-toggle-details');
 
     closeBtn.addEventListener('click', () => {{
       panel.style.display = 'none';
@@ -523,6 +642,29 @@ def export_3d_interactive_html(
       panel.style.display = 'block';
       showBtn.style.display = 'none';
     }});
+
+    let detailsVisible = true;
+    if (toggleDetailsBtn && detailsBox) {{
+      toggleDetailsBtn.addEventListener('click', () => {{
+        detailsVisible = !detailsVisible;
+        detailsBox.style.display = detailsVisible ? 'block' : 'none';
+        toggleDetailsBtn.innerText = detailsVisible ? 'Ukryj dane' : 'Pokaż dane';
+      }});
+    }}
+
+    function bindSectionToggle(btnId, bodyId) {{
+      const btn = document.getElementById(btnId);
+      const body = document.getElementById(bodyId);
+      if (!btn || !body) return;
+      let open = true;
+      btn.addEventListener('click', () => {{
+        open = !open;
+        body.style.display = open ? 'block' : 'none';
+        btn.classList.toggle('collapsed', !open);
+      }});
+    }}
+    bindSectionToggle('btn-toggle-terrain-stats', 'terrain-stats-body');
+    bindSectionToggle('btn-toggle-layer-stats', 'layer-stats-body');
 
     // 2. Scena Three.js
     const container = document.getElementById('canvas-container');
@@ -669,6 +811,23 @@ def export_3d_interactive_html(
       scene.add(connectorLinesMesh);
     }}
 
+    // 7b. Krawędzie przejezdne dla quada (fioletowe, domyślnie ukryte)
+    let quadLinesMesh = null;
+    if (data.quad_edge_vertices && data.quad_edge_vertices.length > 0) {{
+      const quadGeom = new THREE.BufferGeometry();
+      quadGeom.setAttribute('position', new THREE.Float32BufferAttribute(data.quad_edge_vertices, 3));
+      const quadMat = new THREE.LineBasicMaterial({{
+        color: 0xe879f9,
+        linewidth: 2,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: true
+      }});
+      quadLinesMesh = new THREE.LineSegments(quadGeom, quadMat);
+      quadLinesMesh.visible = false;
+      scene.add(quadLinesMesh);
+    }}
+
     // 8. Przełączanie widoczności linii szlaków
     let trailsVisible = true;
     const btnToggleTrails = document.getElementById('toggle-trails');
@@ -716,6 +875,18 @@ def export_3d_interactive_html(
       }});
     }}
 
+    // 10b. Podświetlanie krawędzi przejezdnych dla quada
+    let quadVisible = false;
+    const btnToggleQuad = document.getElementById('toggle-quad');
+    if (btnToggleQuad) {{
+      btnToggleQuad.addEventListener('click', () => {{
+        quadVisible = !quadVisible;
+        if (quadLinesMesh) quadLinesMesh.visible = quadVisible;
+        btnToggleQuad.classList.toggle('active', quadVisible);
+        btnToggleQuad.innerText = quadVisible ? "Ukryj krawędzie dla quada (Fioletowe)" : "Podświetl krawędzie dla quada (Fioletowe)";
+      }});
+    }}
+
     // 11. Przełączanie siatki krawędzi (Wireframe)
     let isWireframe = false;
     document.getElementById('toggle-wireframe').addEventListener('click', () => {{
@@ -745,9 +916,9 @@ def export_3d_interactive_html(
         f.write(html_content)
 
     print(f" -> Zapisano interaktywny model 3D (HTML/WebGL) w: {output_html_path}")
-    if trail_nodes_count > 0 or trail_edges_count > 0 or water_nodes_count > 0:
+    if trail_nodes_count > 0 or trail_edges_count > 0 or water_nodes_count > 0 or quad_edges_count > 0:
         print(
             f"    * Szlaki (czerwone): {trail_edges_count:,} odcinków, {trail_nodes_count:,} węzłów | "
             f"Wody (niebieskie): {river_edges_count:,} rzek/zb., {stream_edges_count:,} potoków, {water_nodes_count:,} węzłów | "
-            f"Łączniki: {connector_edges_count:,}."
+            f"Łączniki: {connector_edges_count:,} | Przejezdne dla quada: {quad_edges_count:,}."
         )

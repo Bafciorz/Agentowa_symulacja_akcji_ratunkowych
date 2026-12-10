@@ -1473,15 +1473,6 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
-            if "quad_accessible" in data:
-                data["quad_accessible"] = _parse_bool(data["quad_accessible"], False)
-            else:
-                data["quad_accessible"] = self._compute_quad_accessible(
-                    on_path=data["on_path"],
-                    edge_type=str(data["edge_type"]),
-                    slope_degrees=data["slope_degrees"],
-                    is_stream=data["is_stream"],
-                )
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
