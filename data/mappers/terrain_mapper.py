@@ -8,11 +8,12 @@ Lokalizacja: data/mappers/terrain_mapper.py
 
 import math
 import json
-from typing import Optional, Tuple, Dict, Any, List
+import pickle
+from typing import Optional, Tuple, Dict, Any, List, Union
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import KDTree
 from scipy.ndimage import map_coordinates
 import networkx as nx
 import geopandas as gpd
@@ -48,12 +49,14 @@ class TerrainGraphMapper:
         * edge_type: typ krawędzi ("terrain", "trail", "stream", "river", "water_body", "bridge", "connector")
         * eta_roughness: współczynnik szorstkości/oporu podłoża (używany m.in. w modelu Pandolfa)
         * edge_time_constant_min: prekomputowana stała czasowa krawędzi [min] wg modelu Campbella i Sullivana
+        * quad_accessible: czy krawędź jest przejezdna dla quada (szlaki/mosty: True; poza szlakiem <= 15°: True; wody/potoki: False)
         * is_stream: czy krawędź biegnie wzdłuż potoku górskiego
         * near_water: czy krawędź leży w bezpośrednim sąsiedztwie wody (<= 50 m)
         * water_proximity: ciągła bliskość wody w zakresie [0.0, 1.0]
-    - Zapis grafu do formatu GraphML.
-    - Odczyt gotowego grafu z formatu GraphML.
+    - Zapis i odczyt grafu w formacie binarnym .pkl (pickle) oraz GraphML.
     """
+
+    MAX_OFF_PATH_QUAD_SLOPE_DEG: float = 15.0
 
     def __init__(self, metric_crs: str = "EPSG:2180"):
         self.metric_crs = metric_crs
@@ -154,6 +157,26 @@ class TerrainGraphMapper:
         return round((dist_3d / v_edge_base) / 60.0, 6)
 
     @staticmethod
+    def _compute_quad_accessible(
+        on_path: bool,
+        edge_type: str,
+        slope_degrees: float,
+        is_stream: bool = False,
+        max_off_path_slope_deg: float = MAX_OFF_PATH_QUAD_SLOPE_DEG,
+    ) -> bool:
+        """
+        Wyznacza dostępność krawędzi dla quada ratowniczego:
+        - rzeki, zbiorniki wodne i potoki: zawsze False,
+        - szlaki i mosty (on_path == True): zawsze True,
+        - teren poza szlakiem (on_path == False): True tylko dla łagodnego nachylenia <= 15°.
+        """
+        if edge_type in ("river", "water_body", "stream") or is_stream:
+            return False
+        if on_path:
+            return True
+        return abs(slope_degrees) <= max_off_path_slope_deg
+
+    @staticmethod
     def _compute_edge_attributes(
         u_node: Dict[str, Any],
         v_node: Dict[str, Any],
@@ -190,6 +213,12 @@ class TerrainGraphMapper:
             on_path=on_path,
             eta_roughness=eta_roughness,
         )
+        quad_accessible = TerrainGraphMapper._compute_quad_accessible(
+            on_path=bool(on_path),
+            edge_type=str(edge_type),
+            slope_degrees=slope_degrees,
+            is_stream=bool(is_stream),
+        )
 
         return {
             "distance_2d": round(dist_2d, 2),
@@ -200,6 +229,7 @@ class TerrainGraphMapper:
             "edge_type": str(edge_type),
             "eta_roughness": eta_roughness,
             "edge_time_constant_min": edge_time_constant_min,
+            "quad_accessible": bool(quad_accessible),
             "is_stream": bool(is_stream),
             "near_water": bool(near_water),
             "water_proximity": float(water_proximity),
@@ -211,7 +241,7 @@ class TerrainGraphMapper:
         ys_metric: np.ndarray,
         lons: np.ndarray,
         lats: np.ndarray,
-        terrain_kdtree: cKDTree,
+        terrain_kdtree: KDTree,
         terrain_zs: np.ndarray,
         dem_raster_path: Optional[str] = None
     ) -> np.ndarray:
@@ -401,8 +431,8 @@ class TerrainGraphMapper:
         terrain_node_ids: List[str],
         terrain_coords_arr: np.ndarray,
         terrain_zs_arr: np.ndarray,
-        terrain_kdtree: cKDTree,
-        grid_bbox: geom.base.BaseGeometry,
+        terrain_kdtree: KDTree,
+        grid_bbox: geom.Polygon,
         step_meters: float,
         off_trail_friction: float,
         trail_friction: float,
@@ -1166,9 +1196,9 @@ class TerrainGraphMapper:
                     for geom_obj in geoms:
                         if geom_obj is None or geom_obj.is_empty:
                             continue
-                        if geom_obj.geom_type == "LineString":
-                            lines = [geom_obj]
-                        elif geom_obj.geom_type == "MultiLineString":
+                        if isinstance(geom_obj, geom.LineString):
+                            lines: List[geom.LineString] = [geom_obj]
+                        elif isinstance(geom_obj, geom.MultiLineString):
                             lines = list(geom_obj.geoms)
                         else:
                             continue
@@ -1221,7 +1251,7 @@ class TerrainGraphMapper:
                         tlats = np.asarray(tlats_raw, dtype=np.float64)
 
                         # Drzewo KDTree na węzłach siatki terenu
-                        terrain_kdtree = cKDTree(terrain_coords_arr)
+                        terrain_kdtree = KDTree(terrain_coords_arr)
 
                         # Próbkowanie ciągłych rzędnych wysokościowych (DEM / IDW)
                         tz_arr = self._sample_trail_elevations(
@@ -1310,7 +1340,7 @@ class TerrainGraphMapper:
             w_min_xm, w_min_ym = float(t_coords_arr[:, 0].min()), float(t_coords_arr[:, 1].min())
             w_max_xm, w_max_ym = float(t_coords_arr[:, 0].max()), float(t_coords_arr[:, 1].max())
             w_bbox = geom.box(w_min_xm, w_min_ym, w_max_xm, w_max_ym)
-            w_kdtree = cKDTree(t_coords_arr)
+            w_kdtree = KDTree(t_coords_arr)
             water_stats = self._integrate_water_layer(
                 G=G,
                 water_path=water_path,
@@ -1351,6 +1381,41 @@ class TerrainGraphMapper:
 
         return G
 
+    @staticmethod
+    def save_pickle(G: nx.DiGraph, path: Union[str, Path]) -> None:
+        """Zapisuje graf do pliku binarnego .pkl (pickle) z najwyższym protokołem."""
+        out_file = Path(path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_file, "wb") as f:
+            pickle.dump(G, f, protocol=pickle.HIGHEST_PROTOCOL)
+        print(f"[*] Graf pomyślnie zapisany w pliku binarnym (pickle): {out_file}")
+
+    @staticmethod
+    def load_pickle(path: Union[str, Path]) -> nx.DiGraph:
+        """Wczytuje graf bezpośrednio z pliku binarnego .pkl (pickle)."""
+        in_file = Path(path)
+        if not in_file.is_file():
+            raise FileNotFoundError(f"Nie odnaleziono pliku grafu (pickle): {in_file}")
+
+        with open(in_file, "rb") as f:
+            G = pickle.load(f)
+
+        if not isinstance(G, nx.DiGraph):
+            raise TypeError(
+                f"Obiekt wczytany z pliku {in_file} nie jest grafem nx.DiGraph (otrzymano: {type(G).__name__})."
+            )
+
+        trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "trail" or d.get("on_path"))
+        water_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "water")
+        trail_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "trail")
+        water_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") in ("stream", "river", "water_body"))
+        connector_edges = sum(1 for _, _, d in G.edges(data=True) if d.get("edge_type") == "connector")
+        print(
+            f"[*] Wczytano graf (pickle): {G.number_of_nodes():,} węzłów (szlaki: {trail_nodes:,}, wody: {water_nodes:,}), "
+            f"{G.number_of_edges():,} krawędzi (szlaki: {trail_edges:,}, wody: {water_edges:,}, łączniki: {connector_edges:,}) z: {in_file}"
+        )
+        return G
+
     def save_graph(self, G: nx.DiGraph, output_path: str):
         """
         Zapisuje graf do uniwersalnego formatu GraphML.
@@ -1359,20 +1424,29 @@ class TerrainGraphMapper:
         out_file = Path(output_path)
         out_file.parent.mkdir(parents=True, exist_ok=True)
 
-        for k, v in list(G.graph.items()):
-            if isinstance(v, (list, tuple, dict)):
-                G.graph[k] = json.dumps(v)
-            elif not isinstance(v, (int, float, str, bool)):
-                G.graph[k] = str(v)
+        orig_graph_attrs = dict(G.graph)
+        try:
+            for k, v in list(G.graph.items()):
+                if isinstance(v, (list, tuple, dict)):
+                    G.graph[k] = json.dumps(v)
+                elif not isinstance(v, (int, float, str, bool)):
+                    G.graph[k] = str(v)
 
-        nx.write_graphml(G, str(out_file))
+            nx.write_graphml(G, str(out_file))
+        finally:
+            G.graph.clear()
+            G.graph.update(orig_graph_attrs)
+
         print(f"[*] Graf pomyślnie zapisany w pliku: {out_file}")
 
     def load_graph(self, input_path: str) -> nx.DiGraph:
-        """Wczytuje graf z formatu GraphML i zapewnia właściwe typy liczbowe i logiczne atrybutów."""
+        """Wczytuje graf z formatu GraphML (lub .pkl) i zapewnia właściwe typy liczbowe i logiczne atrybutów."""
         in_file = Path(input_path)
         if not in_file.is_file():
             raise FileNotFoundError(f"Nie odnaleziono pliku grafu: {in_file}")
+
+        if in_file.suffix.lower() in (".pkl", ".pickle"):
+            return self.load_pickle(in_file)
 
         G = nx.read_graphml(str(in_file))
 
@@ -1404,6 +1478,15 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            if "quad_accessible" in data:
+                data["quad_accessible"] = _parse_bool(data["quad_accessible"], False)
+            else:
+                data["quad_accessible"] = self._compute_quad_accessible(
+                    on_path=data["on_path"],
+                    edge_type=str(data["edge_type"]),
+                    slope_degrees=data["slope_degrees"],
+                    is_stream=data["is_stream"],
+                )
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
@@ -1425,6 +1508,15 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            if "quad_accessible" in data:
+                data["quad_accessible"] = _parse_bool(data["quad_accessible"], False)
+            else:
+                data["quad_accessible"] = self._compute_quad_accessible(
+                    on_path=data["on_path"],
+                    edge_type=str(data["edge_type"]),
+                    slope_degrees=data["slope_degrees"],
+                    is_stream=data["is_stream"],
+                )
 
         if "step_meters" in G.graph:
             try:

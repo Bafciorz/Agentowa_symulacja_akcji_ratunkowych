@@ -66,6 +66,7 @@ def test_points_and_graph_save_load_lifecycle():
         tmp_path = Path(tmpdir)
         points_file = tmp_path / "test_points.json"
         graph_file = tmp_path / "test_graph.graphml"
+        pickle_file = tmp_path / "test_graph.pkl"
         html_file = tmp_path / "test_model.html"
 
         # 1. Zapis punktów przez downloader i odczyt przez mapper
@@ -75,14 +76,19 @@ def test_points_and_graph_save_load_lifecycle():
         assert len(loaded_pts) == 4
         assert loaded_meta["area_name"] == "Test Area"
 
-        # 2. Budowa i zapis grafu przez mapper
+        # 2. Budowa i zapis grafu przez mapper (GraphML oraz binarny .pkl)
         G = mapper.build_network_graph(loaded_pts, metadata=loaded_meta)
         mapper.save_graph(G, str(graph_file))
+        mapper.save_pickle(G, str(pickle_file))
 
-        # 3. Odczyt grafu przez mapper
+        # 3. Odczyt grafu przez mapper (GraphML oraz .pkl)
         loaded_G = mapper.load_graph(str(graph_file))
         assert loaded_G.number_of_nodes() == 4
         assert loaded_G.number_of_edges() > 0
+
+        loaded_pkl_G = mapper.load_pickle(str(pickle_file))
+        assert loaded_pkl_G.number_of_nodes() == 4
+        assert loaded_pkl_G.number_of_edges() == loaded_G.number_of_edges()
 
         for _, d in loaded_G.nodes(data=True):
             assert isinstance(d["z"], float)

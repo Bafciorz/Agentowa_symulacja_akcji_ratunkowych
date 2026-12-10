@@ -22,7 +22,7 @@ from data.mappers.terrain_mapper import TerrainGraphMapper
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Budowa grafu rzeźby terenu z punktów wysokościowych i szlaków (GraphML)."
+        description="Budowa grafu rzeźby terenu z punktów wysokościowych i szlaków (.pkl / GraphML)."
     )
     parser.add_argument(
         "--points-file",
@@ -91,10 +91,22 @@ def main():
         help="Współczynnik oporu poruszania się poza szlakiem (domyślnie: 4.0)"
     )
     parser.add_argument(
+        "--output-pickle",
+        type=str,
+        default=None,
+        help="Ścieżka do wyjściowego pliku binarnego .pkl (domyślnie: data/trails/gorce_terrain_grid.pkl)"
+    )
+    parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Ścieżka do wyjściowego pliku GraphML (domyślnie: data/trails/gorce_terrain_grid.graphml)"
+        help="Ścieżka do wyjściowego pliku grafu (.pkl lub .graphml; domyślnie: data/trails/gorce_terrain_grid.graphml)"
+    )
+    parser.add_argument(
+        "--no-graphml",
+        action="store_true",
+        default=False,
+        help="Pomija zapis pliku GraphML i zapisuje wyłącznie binarny plik .pkl"
     )
 
     args = parser.parse_args()
@@ -102,7 +114,16 @@ def main():
     points_path = Path(args.points_file) if args.points_file else PROJECT_ROOT / "data" / "dem" / "terrain_points.json"
     trails_path = Path(args.trails_file) if args.trails_file else PROJECT_ROOT / "data" / "trails" / "gorce_trails.geojson"
     water_path = Path(args.water_file) if args.water_file else PROJECT_ROOT / "data" / "water" / "gorce_water.geojson"
-    output_graph_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
+
+    default_pickle_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.pkl"
+    default_graphml_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
+
+    if args.output and Path(args.output).suffix.lower() in (".pkl", ".pickle"):
+        output_pickle_path = Path(args.output_pickle) if args.output_pickle else Path(args.output)
+        output_graph_path = None
+    else:
+        output_pickle_path = Path(args.output_pickle) if args.output_pickle else default_pickle_path
+        output_graph_path = None if args.no_graphml else (Path(args.output) if args.output else default_graphml_path)
 
     print("=" * 80)
     print(" BUDOWA GRAFU TERENU ZE SZLAKAMI I WODAMI (MAPPER - 100% OFFLINE)")
@@ -110,7 +131,9 @@ def main():
     print(f" Plik wejściowy z punktami:  {points_path}")
     print(f" Plik wejściowy szlaków:     {trails_path}")
     print(f" Plik wejściowy wód:         {water_path}")
-    print(f" Plik docelowy grafu:        {output_graph_path}")
+    print(f" Plik docelowy grafu (.pkl): {output_pickle_path}")
+    if output_graph_path is not None:
+        print(f" Plik docelowy GraphML:      {output_graph_path}")
     print(f" Tryb szlaków:               oryginalne węzły + łączniki do {args.trail_connect_k} najbliższych węzłów siatki")
     print(f" Tryb wód:                   oryginalne węzły + łączniki potoków (k={args.water_connect_k}) + nieprzekraczalne rzeki")
     print(f" Filtrowanie odizolowanych:  {'NIE (zachowaj wszystkie)' if args.keep_isolated_trails else f'TAK (główna sieć + brzegowe >= {args.min_border_trail_length:.0f} m)'}")
@@ -163,8 +186,10 @@ def main():
         water_simplify_tolerance=args.water_simplify
     )
 
-    # 3. Zapis do GraphML
-    mapper.save_graph(G, str(output_graph_path))
+    # 3. Zapis do pliku binarnego .pkl (domyślnie data/trails/gorce_terrain_grid.pkl) oraz opcjonalnie GraphML
+    mapper.save_pickle(G, str(output_pickle_path))
+    if output_graph_path is not None:
+        mapper.save_graph(G, str(output_graph_path))
 
     # 4. Zestawienie statystyk
     nodes = list(G.nodes(data=True))
@@ -183,6 +208,7 @@ def main():
     river_edges = sum(1 for _, _, d in edges if d.get("edge_type") in ("river", "water_body"))
     bridge_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "bridge")
     connector_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "connector")
+    quad_edges = sum(1 for _, _, d in edges if d.get("quad_accessible"))
     edge_constants = [
         d.get("edge_time_constant_min", 0.0)
         for _, _, d in edges
@@ -205,6 +231,7 @@ def main():
     print(f"  * Krawędzie rzek / zbiorników:    {river_edges:,}")
     print(f"  * Krawędzie mostów / brodów:      {bridge_edges:,}")
     print(f"  * Krawędzie łącznikowe:           {connector_edges:,}")
+    print(f"  * Krawędzie przejezdne dla quada: {quad_edges:,}")
     print(f" Średnia łączność węzła:            {len(edges)/len(nodes):.2f} krawędzi/węzeł")
     print(f" Zakres wysokości terenu n.p.m.:    min = {min(elevations):.1f} m, max = {max(elevations):.1f} m")
     print(f" Różnica wysokości (deniwelacja):   {max(elevations) - min(elevations):.1f} m")
@@ -213,7 +240,9 @@ def main():
     print(f" Średnia długość krawędzi 3D:       {sum(dists_3d)/len(dists_3d):.1f} m")
     if edge_constants:
         print(f" Średnia stała czasowa krawędzi:    {sum(edge_constants)/len(edge_constants):.2f} min (Campbell & Sullivan)")
-    print(f"\n Plik grafu zapisany w: {output_graph_path}")
+    print(f"\n Plik binarny grafu (.pkl) zapisany w: {output_pickle_path}")
+    if output_graph_path is not None:
+        print(f" Plik GraphML zapisany w:              {output_graph_path}")
     print(" Następny krok: uruchom wizualizację mapy 3D (szlaki na czerwono, wody na niebiesko):")
     print(" -> python data/visualizers/visualize_terrain_3d.py")
     print("=" * 80)

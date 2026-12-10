@@ -20,7 +20,9 @@ data/dem/cache_tiles/
 
 # Wygenerowane duże grafy terenu i modele 3D
 *.graphml
+*.pkl
 data/trails/*.html
 
 # macOS
 .DS_Store
+raport_postepu_2.tex
