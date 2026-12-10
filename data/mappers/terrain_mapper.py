@@ -6,6 +6,7 @@ oraz integrację ze szlakami turystycznymi, siecią wodną i modelem ruchu (Camp
 Lokalizacja: data/mappers/terrain_mapper.py
 """
 
+from collections import deque
 import math
 import json
 import pickle
@@ -53,10 +54,13 @@ class TerrainGraphMapper:
         * is_stream: czy krawędź biegnie wzdłuż potoku górskiego
         * near_water: czy krawędź leży w bezpośrednim sąsiedztwie wody (<= 50 m)
         * water_proximity: ciągła bliskość wody w zakresie [0.0, 1.0]
+        * forest_density: zagęszczenie zadrzewienia/zarośli [0.0, 1.0] z satelitarnego rastra ESA WorldCover 10m
+        * landcover: dominująca klasa pokrycia terenu ("forest", "shrub", "grassland", "cropland", "built_up", "bare", "water", "wetland")
     - Zapis i odczyt grafu w formacie binarnym .pkl (pickle) oraz GraphML.
     """
 
     MAX_OFF_PATH_QUAD_SLOPE_DEG: float = 15.0
+    MAX_OFF_PATH_QUAD_FOREST_DENSITY: float = 0.35
 
     def __init__(self, metric_crs: str = "EPSG:2180"):
         self.metric_crs = metric_crs
@@ -162,19 +166,22 @@ class TerrainGraphMapper:
         edge_type: str,
         slope_degrees: float,
         is_stream: bool = False,
+        forest_density: float = 0.0,
         max_off_path_slope_deg: float = MAX_OFF_PATH_QUAD_SLOPE_DEG,
+        max_off_path_forest_density: float = MAX_OFF_PATH_QUAD_FOREST_DENSITY,
     ) -> bool:
         """
         Wyznacza dostępność krawędzi dla quada ratowniczego:
         - rzeki, zbiorniki wodne i potoki: zawsze False,
         - szlaki i mosty (on_path == True): zawsze True,
-        - teren poza szlakiem (on_path == False): True tylko dla łagodnego nachylenia <= 15°.
+        - teren poza szlakiem (on_path == False): True tylko dla łagodnego nachylenia <= 15°
+          oraz otwartego terenu poza zwartym lasem (forest_density <= 0.35).
         """
         if edge_type in ("river", "water_body", "stream") or is_stream:
             return False
         if on_path:
             return True
-        return abs(slope_degrees) <= max_off_path_slope_deg
+        return (abs(slope_degrees) <= max_off_path_slope_deg) and (forest_density <= max_off_path_forest_density)
 
     @staticmethod
     def _compute_edge_attributes(
@@ -233,6 +240,8 @@ class TerrainGraphMapper:
             "is_stream": bool(is_stream),
             "near_water": bool(near_water),
             "water_proximity": float(water_proximity),
+            "forest_density": 0.0,
+            "landcover": "unknown",
         }
 
     def _sample_trail_elevations(
@@ -666,6 +675,9 @@ class TerrainGraphMapper:
                     is_stream=bool(is_str),
                     near_water=bool(is_water_node),
                     water_proximity=1.0 if is_water_node else 0.0,
+                    forest_density=0.0,
+                    landcover="water" if is_water_node else "unknown",
+                    eta_roughness=1.0,
                 )
 
             # 1. Krawędzie potoków (przechodnie, is_stream=True)
@@ -1041,6 +1053,304 @@ class TerrainGraphMapper:
         )
         return stats
 
+    @staticmethod
+    def _box_sum_2d(mask_2d: np.ndarray, r0: np.ndarray, r1: np.ndarray, c0: np.ndarray, c1: np.ndarray) -> np.ndarray:
+        """
+        Oblicza wektorowo sumy pikseli w prostokątnych oknach [r0:r1, c0:c1] w czasie O(1) na punkt
+        za pomocą dwuwymiarowej tablicy sum prefiksowych (2D Summed-Area Table / Integral Image).
+        """
+        h, w = mask_2d.shape
+        sat = np.zeros((h + 1, w + 1), dtype=np.int32)
+        sat[1:, 1:] = np.cumsum(np.cumsum(mask_2d, axis=0, dtype=np.int32), axis=1, dtype=np.int32)
+        return sat[r1, c1] - sat[r0, c1] - sat[r1, c0] + sat[r0, c0]
+
+    @classmethod
+    def _sample_landcover_windows(
+        cls,
+        lons: np.ndarray,
+        lats: np.ndarray,
+        landcover_raster_path: Union[str, Path],
+        window_radius_m: float = 50.0,
+        default_off_trail_eta: float = 2.68,
+    ) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+        """
+        Próbkuje raster satelitarny ESA WorldCover 10m w oknie o promieniu window_radius_m wokół każdego punktu.
+        Zwraca krotkę: (forest_densities [0..1], local_etas [>=1.0], landcover_keys [str]).
+        """
+        from data.downloaders.download_landcover_raster import WORLDCOVER_CLASSES, WorldCoverDownloader
+
+        arr, (min_lon, min_lat, max_lon, max_lat) = WorldCoverDownloader.load_raster_array(Path(landcover_raster_path))
+        h, w = arr.shape
+        n_pts = len(lons)
+
+        forest_densities = np.zeros(n_pts, dtype=np.float64)
+        local_etas = np.full(n_pts, float(default_off_trail_eta), dtype=np.float64)
+        landcover_keys: List[str] = ["unknown"] * n_pts
+
+        if h == 0 or w == 0 or n_pts == 0:
+            return forest_densities, local_etas, landcover_keys
+
+        scale_x = (max_lon - min_lon) / w
+        scale_y = (max_lat - min_lat) / h
+
+        inside = (lons >= min_lon) & (lons <= max_lon) & (lats >= min_lat) & (lats <= max_lat)
+        if not np.any(inside):
+            return forest_densities, local_etas, landcover_keys
+
+        in_idxs = np.flatnonzero(inside)
+        q_lons = lons[in_idxs]
+        q_lats = lats[in_idxs]
+
+        mean_lat_rad = math.radians(float(np.mean(q_lats)))
+        meters_per_deg_lat = 111220.0
+        meters_per_deg_lon = max(111320.0 * math.cos(mean_lat_rad), 1e-3)
+
+        half_rows = max(0, int(round(window_radius_m / max(scale_y * meters_per_deg_lat, 1e-6))))
+        half_cols = max(0, int(round(window_radius_m / max(scale_x * meters_per_deg_lon, 1e-6))))
+
+        center_cols = np.clip(np.floor((q_lons - min_lon) / scale_x).astype(np.int32), 0, w - 1)
+        center_rows = np.clip(np.floor((max_lat - q_lats) / scale_y).astype(np.int32), 0, h - 1)
+
+        r0 = np.clip(center_rows - half_rows, 0, h - 1)
+        r1 = np.clip(center_rows + half_rows + 1, 1, h)
+        c0 = np.clip(center_cols - half_cols, 0, w - 1)
+        c1 = np.clip(center_cols + half_cols + 1, 1, w)
+
+        valid_counts = cls._box_sum_2d(arr > 0, r0, r1, c0, c1)
+        m = len(in_idxs)
+        wooded_counts = np.zeros(m, dtype=np.int32)
+        eta_weighted_sum = np.zeros(m, dtype=np.float64)
+        best_counts = np.full(m, -1, dtype=np.int32)
+        best_codes = np.zeros(m, dtype=np.int32)
+
+        unique_codes = [int(c) for c in np.unique(arr) if int(c) > 0]
+        for code in unique_codes:
+            meta = WORLDCOVER_CLASSES.get(
+                code,
+                {"key": f"class_{code}", "eta_roughness": float(default_off_trail_eta), "is_wooded": False},
+            )
+            cnts = cls._box_sum_2d(arr == code, r0, r1, c0, c1)
+            if bool(meta["is_wooded"]):
+                wooded_counts += cnts
+            eta_weighted_sum += cnts.astype(np.float64) * float(meta["eta_roughness"])
+
+            better = cnts > best_counts
+            best_counts[better] = cnts[better]
+            best_codes[better] = code
+
+        has_valid = valid_counts > 0
+        if np.any(has_valid):
+            denom = valid_counts[has_valid].astype(np.float64)
+            valid_global_idxs = in_idxs[has_valid]
+            forest_densities[valid_global_idxs] = np.round(wooded_counts[has_valid] / denom, 4)
+            local_etas[valid_global_idxs] = np.round(np.maximum(1.0, eta_weighted_sum[has_valid] / denom), 4)
+
+            code_to_key = {k: str(v["key"]) for k, v in WORLDCOVER_CLASSES.items()}
+            for local_pos, global_pos in zip(np.flatnonzero(has_valid), valid_global_idxs):
+                c_val = int(best_codes[local_pos])
+                landcover_keys[int(global_pos)] = code_to_key.get(c_val, f"class_{c_val}")
+
+        return forest_densities, local_etas, landcover_keys
+
+    def _integrate_landcover_layer(
+        self,
+        G: nx.DiGraph,
+        landcover_raster_path: str,
+        off_trail_friction: float = 4.0,
+        window_radius_m: float = 50.0,
+        max_off_path_forest_density: float = MAX_OFF_PATH_QUAD_FOREST_DENSITY,
+    ) -> Dict[str, Any]:
+        """
+        Integruje satelitarną warstwę pokrycia i zalesienia terenu (ESA WorldCover 10m) z grafem:
+        1. Wylicza dla każdego węzła: forest_density [0..1], landcover oraz eta_roughness (używane m.in. przez POD w SearchManager).
+        2. Aktualizuje krawędzie o średnie forest_density i landcover, a dla krawędzi pozaszlakowych
+           przelicza realistyczne eta_roughness, stałą czasową edge_time_constant_min oraz quad_accessible
+           (blokując wjazd quada poza szlakiem w gęsty las i zarośla).
+        """
+        print(f"[*] Integracja satelitarnej warstwy pokrycia i zalesienia terenu z pliku: {landcover_raster_path}...")
+        node_ids = list(G.nodes())
+        if not node_ids:
+            return {"mean_forest_density": 0.0, "wooded_nodes": 0, "open_nodes": 0, "quad_edges": 0}
+
+        lons = np.array([float(G.nodes[nid]["x"]) for nid in node_ids], dtype=np.float64)
+        lats = np.array([float(G.nodes[nid]["y"]) for nid in node_ids], dtype=np.float64)
+        default_eta = round(max(1.0, 0.67 * float(off_trail_friction)), 4)
+
+        f_dens, loc_etas, lc_keys = self._sample_landcover_windows(
+            lons=lons,
+            lats=lats,
+            landcover_raster_path=landcover_raster_path,
+            window_radius_m=window_radius_m,
+            default_off_trail_eta=default_eta,
+        )
+
+        raw_local_eta_by_node: Dict[str, float] = {}
+        wooded_nodes = 0
+        open_nodes = 0
+
+        for idx_n, nid in enumerate(node_ids):
+            ndata = G.nodes[nid]
+            fd_val = float(f_dens[idx_n])
+            eta_loc = float(loc_etas[idx_n])
+            lc_val = lc_keys[idx_n]
+            raw_local_eta_by_node[nid] = eta_loc
+
+            ndata["forest_density"] = fd_val
+            if ndata.get("node_type") == "water":
+                ndata["landcover"] = "water"
+            elif lc_val != "unknown":
+                ndata["landcover"] = lc_val
+
+            # Na przecince szlaku / moście widoczność z powietrza/patrolu jest wyższa niż w gęstwinie poza szlakiem
+            if ndata.get("on_path"):
+                ndata["eta_roughness"] = round(max(1.0, 1.0 + 0.35 * (eta_loc - 1.0)), 4)
+            else:
+                ndata["eta_roughness"] = eta_loc
+
+            if fd_val >= 0.5:
+                wooded_nodes += 1
+            elif lc_val in ("grassland", "cropland", "built_up", "bare"):
+                open_nodes += 1
+
+        quad_edges = 0
+        for u_id, v_id, edata in G.edges(data=True):
+            u_node = G.nodes[u_id]
+            v_node = G.nodes[v_id]
+            u_fd = float(u_node.get("forest_density", 0.0))
+            v_fd = float(v_node.get("forest_density", 0.0))
+            edge_fd = round(0.5 * (u_fd + v_fd), 4)
+            edata["forest_density"] = edge_fd
+
+            etype = str(edata.get("edge_type", "terrain"))
+            on_p = bool(edata.get("on_path", False))
+            is_str = bool(edata.get("is_stream", False))
+
+            if etype in ("river", "water_body", "stream"):
+                edata["landcover"] = "water"
+            else:
+                edata["landcover"] = str(v_node.get("landcover", u_node.get("landcover", "unknown")))
+
+            if not on_p and etype not in ("river", "water_body"):
+                edge_eta = round(0.5 * (raw_local_eta_by_node[u_id] + raw_local_eta_by_node[v_id]), 4)
+                if is_str:
+                    edge_eta = max(edge_eta, 2.80)
+                edata["eta_roughness"] = edge_eta
+                edata["edge_time_constant_min"] = self._compute_edge_time_constant_min(
+                    dist_2d=float(edata["distance_2d"]),
+                    dist_3d=float(edata["distance_3d"]),
+                    dz=float(edata["elevation_change"]),
+                    on_path=False,
+                    eta_roughness=edge_eta,
+                )
+
+            qa = self._compute_quad_accessible(
+                on_path=on_p,
+                edge_type=etype,
+                slope_degrees=float(edata["slope_degrees"]),
+                is_stream=is_str,
+                forest_density=edge_fd,
+                max_off_path_forest_density=max_off_path_forest_density,
+            )
+            edata["quad_accessible"] = qa
+            if qa:
+                quad_edges += 1
+
+        mean_fd = round(float(np.mean(f_dens)), 4)
+        G.graph["has_landcover"] = True
+        G.graph["mean_forest_density"] = mean_fd
+        print(
+            f"    -> Zintegrowano pokrycie terenu (okno ±{window_radius_m:.0f} m): średnie zalesienie = {mean_fd * 100.0:.1f}%, "
+            f"węzły zalesione = {wooded_nodes:,}, polany/otwarte = {open_nodes:,}, "
+            f"krawędzie przejezdne dla quada = {quad_edges:,}."
+        )
+        return {
+            "mean_forest_density": mean_fd,
+            "wooded_nodes": wooded_nodes,
+            "open_nodes": open_nodes,
+            "quad_edges": quad_edges,
+        }
+
+    @staticmethod
+    def _prune_disconnected_quad_edges(G: nx.DiGraph) -> int:
+        """
+        Ustawia quad_accessible = False na wszystkich krawędziach niepołączonych z główną
+        siecią szlaków (na której leżą bazy GOPR). Eliminuje odcięte w środku lasu lub za rzeką
+        "wyspy" płaskiego terenu, do których żaden quad fizycznie nie ma jak dojechać.
+        Zwraca liczbę wyłączonych krawędzi.
+        """
+        on_path_nodes = [nid for nid, nd in G.nodes(data=True) if nd.get("on_path")]
+        if not on_path_nodes:
+            return 0
+
+        on_path_set = set(on_path_nodes)
+        visited: set = set()
+        best_component: set = set()
+        best_trail_count = -1
+
+        for start_node in on_path_nodes:
+            if start_node in visited:
+                continue
+            comp: set = {start_node}
+            visited.add(start_node)
+            queue: deque = deque([start_node])
+            trail_count = 1
+
+            while queue:
+                curr = queue.popleft()
+                for _, succ, edata in G.out_edges(curr, data=True):
+                    if succ not in visited and edata.get("quad_accessible"):
+                        visited.add(succ)
+                        comp.add(succ)
+                        if succ in on_path_set:
+                            trail_count += 1
+                        queue.append(succ)
+                for pred, _, edata in G.in_edges(curr, data=True):
+                    if pred not in visited and edata.get("quad_accessible"):
+                        visited.add(pred)
+                        comp.add(pred)
+                        if pred in on_path_set:
+                            trail_count += 1
+                        queue.append(pred)
+
+            if trail_count > best_trail_count or (
+                trail_count == best_trail_count and len(comp) > len(best_component)
+            ):
+                best_trail_count = trail_count
+                best_component = comp
+
+        seed_trail_nodes = [n for n in best_component if n in on_path_set]
+        fwd_reachable: set = set(seed_trail_nodes)
+        q_fwd: deque = deque(seed_trail_nodes)
+        while q_fwd:
+            curr = q_fwd.popleft()
+            for _, succ, edata in G.out_edges(curr, data=True):
+                if succ not in fwd_reachable and edata.get("quad_accessible"):
+                    fwd_reachable.add(succ)
+                    q_fwd.append(succ)
+
+        bwd_reachable: set = set(seed_trail_nodes)
+        q_bwd: deque = deque(seed_trail_nodes)
+        while q_bwd:
+            curr = q_bwd.popleft()
+            for pred, _, edata in G.in_edges(curr, data=True):
+                if pred not in bwd_reachable and edata.get("quad_accessible"):
+                    bwd_reachable.add(pred)
+                    q_bwd.append(pred)
+
+        valid_quad_nodes = fwd_reachable & bwd_reachable
+        pruned_edges = 0
+        for u_id, v_id, edata in G.edges(data=True):
+            if edata.get("quad_accessible") and (u_id not in valid_quad_nodes or v_id not in valid_quad_nodes):
+                edata["quad_accessible"] = False
+                pruned_edges += 1
+
+        if pruned_edges > 0:
+            print(
+                f"    -> Filtr spójności dróg quadowych z siecią szlaków/baz: wyłączono {pruned_edges:,} "
+                f"odizolowanych krawędzi ('wysp' bez dojazdu)."
+            )
+        return pruned_edges
+
     def build_network_graph(
         self,
         grid_points: List[Dict[str, Any]],
@@ -1057,7 +1367,9 @@ class TerrainGraphMapper:
         min_border_trail_meters: float = 500.0,
         water_path: Optional[str] = None,
         water_connect_k: int = 4,
-        water_simplify_tolerance: float = 25.0
+        water_simplify_tolerance: float = 25.0,
+        landcover_raster_path: Optional[str] = None,
+        landcover_window_meters: float = 50.0,
     ) -> nx.DiGraph:
         """
         Buduje dwuwarstwowy skierowany graf topograficzny:
@@ -1117,6 +1429,9 @@ class TerrainGraphMapper:
                 is_stream=False,
                 near_water=False,
                 water_proximity=0.0,
+                forest_density=0.0,
+                landcover="unknown",
+                eta_roughness=1.0,
             )
 
         # 8 kierunków sąsiedztwa w regularnej siatce terenu
@@ -1277,6 +1592,9 @@ class TerrainGraphMapper:
                                 is_stream=False,
                                 near_water=False,
                                 water_proximity=0.0,
+                                forest_density=0.0,
+                                landcover="unknown",
+                                eta_roughness=1.0,
                             )
 
                         # 2. Dodanie dwukierunkowych krawędzi wzdłuż szlaków
@@ -1353,6 +1671,18 @@ class TerrainGraphMapper:
                 water_simplify_tolerance=water_simplify_tolerance,
             )
 
+        landcover_stats = None
+        if landcover_raster_path and Path(landcover_raster_path).is_file():
+            landcover_stats = self._integrate_landcover_layer(
+                G=G,
+                landcover_raster_path=landcover_raster_path,
+                off_trail_friction=off_trail_friction,
+                window_radius_m=landcover_window_meters,
+            )
+
+        pruned_quad_edges = self._prune_disconnected_quad_edges(G)
+        G.graph["pruned_quad_island_edges"] = int(pruned_quad_edges)
+
         G.graph["trail_connect_k"] = int(trail_connect_k)
         G.graph["water_connect_k"] = int(water_connect_k)
         G.graph["trail_integration_mode"] = "exact_nodes"
@@ -1372,6 +1702,11 @@ class TerrainGraphMapper:
                 f"    * Krawędzie wodne i mostowe:          potoki={water_stats['stream_edges']:,}, "
                 f"rzeki={water_stats['river_edges']:,}, zbiorniki={water_stats['water_body_edges']:,}, "
                 f"mosty={water_stats['bridge_edges']:,}"
+            )
+        if landcover_stats is not None:
+            print(
+                f"    * Pokrycie terenu (WorldCover 10m):   zalesienie={landcover_stats['mean_forest_density'] * 100.0:.1f}%, "
+                f"las/zarośla={landcover_stats['wooded_nodes']:,}, polany/otwarte={landcover_stats['open_nodes']:,}"
             )
 
         return G
@@ -1473,6 +1808,9 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            data["forest_density"] = float(data.get("forest_density", 0.0))
+            data["landcover"] = str(data.get("landcover", "unknown"))
+            data["eta_roughness"] = max(1.0, float(data.get("eta_roughness", 1.0)))
 
         for u, v, data in G.edges(data=True):
             data["distance_2d"] = float(data.get("distance_2d", 0.0))
@@ -1494,6 +1832,8 @@ class TerrainGraphMapper:
             data["is_stream"] = _parse_bool(data.get("is_stream", False), False)
             data["near_water"] = _parse_bool(data.get("near_water", False), False)
             data["water_proximity"] = float(data.get("water_proximity", 0.0))
+            data["forest_density"] = float(data.get("forest_density", 0.0))
+            data["landcover"] = str(data.get("landcover", "unknown"))
             if "quad_accessible" in data:
                 data["quad_accessible"] = _parse_bool(data["quad_accessible"], False)
             else:
@@ -1502,6 +1842,7 @@ class TerrainGraphMapper:
                     edge_type=str(data["edge_type"]),
                     slope_degrees=data["slope_degrees"],
                     is_stream=data["is_stream"],
+                    forest_density=data["forest_density"],
                 )
 
         if "step_meters" in G.graph:

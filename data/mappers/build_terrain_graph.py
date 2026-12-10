@@ -61,6 +61,18 @@ def main():
         help="Ścieżka do pliku rastra DEM GeoTIFF (domyślnie: data/dem/gorce_dem.tif)"
     )
     parser.add_argument(
+        "--landcover-file",
+        type=str,
+        default=None,
+        help="Ścieżka do rastra pokrycia terenu ESA WorldCover 10m (domyślnie: data/dem/gorce_worldcover.tif)"
+    )
+    parser.add_argument(
+        "--landcover-window",
+        type=float,
+        default=50.0,
+        help="Promień okna próbkowania zalesienia wokół węzła w metrach (domyślnie: 50.0)"
+    )
+    parser.add_argument(
         "--trail-connect-k",
         type=int,
         default=4,
@@ -114,6 +126,7 @@ def main():
     points_path = Path(args.points_file) if args.points_file else PROJECT_ROOT / "data" / "dem" / "terrain_points.json"
     trails_path = Path(args.trails_file) if args.trails_file else PROJECT_ROOT / "data" / "trails" / "gorce_trails.geojson"
     water_path = Path(args.water_file) if args.water_file else PROJECT_ROOT / "data" / "water" / "gorce_water.geojson"
+    landcover_path = Path(args.landcover_file) if args.landcover_file else PROJECT_ROOT / "data" / "dem" / "gorce_worldcover.tif"
 
     default_pickle_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.pkl"
     default_graphml_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
@@ -131,6 +144,7 @@ def main():
     print(f" Plik wejściowy z punktami:  {points_path}")
     print(f" Plik wejściowy szlaków:     {trails_path}")
     print(f" Plik wejściowy wód:         {water_path}")
+    print(f" Plik pokrycia WorldCover:   {landcover_path}")
     print(f" Plik docelowy grafu (.pkl): {output_pickle_path}")
     if output_graph_path is not None:
         print(f" Plik docelowy GraphML:      {output_graph_path}")
@@ -165,6 +179,15 @@ def main():
         print("    Aby uwzględnić wody i mosty, uruchom najpierw:")
         print("    -> python data/downloaders/download_water_data.py\n")
 
+    landcover_file_arg = None
+    if landcover_path.is_file():
+        landcover_file_arg = str(landcover_path)
+    else:
+        print(f"\n[!] Nie odnaleziono rastra pokrycia terenu ESA WorldCover 10m: {landcover_path}")
+        print("    Graf zostanie utworzony ze stałym oporem pozaszlakowym (bez gęstości zalesienia).")
+        print("    Aby uwzględnić lasy, zarośla i polany górskie, uruchom najpierw:")
+        print("    -> python data/downloaders/download_landcover_raster.py\n")
+
     mapper = TerrainGraphMapper(metric_crs="EPSG:2180")
 
     # 1. Odczyt punktów
@@ -183,7 +206,9 @@ def main():
         min_border_trail_meters=args.min_border_trail_length,
         water_path=water_file_arg,
         water_connect_k=args.water_connect_k,
-        water_simplify_tolerance=args.water_simplify
+        water_simplify_tolerance=args.water_simplify,
+        landcover_raster_path=landcover_file_arg,
+        landcover_window_meters=args.landcover_window,
     )
 
     # 3. Zapis do pliku binarnego .pkl (domyślnie data/trails/gorce_terrain_grid.pkl) oraz opcjonalnie GraphML
@@ -202,6 +227,8 @@ def main():
     water_nodes = sum(1 for _, d in nodes if d.get("node_type") == "water")
     bridge_nodes = sum(1 for _, d in nodes if d.get("node_type") == "bridge")
     near_water_nodes = sum(1 for _, d in nodes if d.get("near_water"))
+    wooded_nodes = sum(1 for _, d in nodes if float(d.get("forest_density", 0.0)) >= 0.5)
+    mean_forest_density = sum(float(d.get("forest_density", 0.0)) for _, d in nodes) / max(1, len(nodes))
     terrain_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "terrain")
     trail_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "trail")
     stream_edges = sum(1 for _, _, d in edges if d.get("edge_type") == "stream")
@@ -224,6 +251,8 @@ def main():
     print(f"  * Węzły wodne (potoki/rzeki/zb.): {water_nodes:,}")
     print(f"  * Węzły mostów / brodów:          {bridge_nodes:,}")
     print(f"  * Węzły blisko wody (<= 50 m):    {near_water_nodes:,}")
+    if G.graph.get("has_landcover"):
+        print(f"  * Węzły zalesione (density>=0.5): {wooded_nodes:,} (średnie zalesienie: {mean_forest_density * 100.0:.1f}%)")
     print(f" Liczba krawędzi ogółem:            {len(edges):,}")
     print(f"  * Krawędzie siatki terenu:        {terrain_edges:,}")
     print(f"  * Krawędzie szlaków:              {trail_edges:,}")

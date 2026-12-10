@@ -318,3 +318,50 @@ def test_pickle_save_load_and_routing_service_init(tmp_path):
         pickle.dump({"not": "a_graph"}, f)
     with pytest.raises(TypeError):
         TerrainRoutingService(invalid_pkl)
+
+
+def test_prune_disconnected_quad_islands_from_trail_network():
+    """
+    Weryfikuje, że odizolowane płaskie polany otoczone barierą leśną / stromym żlebem
+    (niepołączone z główną siecią szlaków i baz GOPR) otrzymują quad_accessible=False
+    i są odrzucane w O(1) przez TerrainRoutingService.
+    """
+    from data.mappers.terrain_mapper import TerrainGraphMapper
+
+    G = nx.DiGraph()
+    # Główna sieć szlaków (z bazą) + przyległa łagodna polana M_Near
+    G.add_node("T0", x_metric=0.0, y_metric=0.0, z=800.0, on_path=True, node_type="trail")
+    G.add_node("T1", x_metric=100.0, y_metric=0.0, z=805.0, on_path=True, node_type="trail")
+    G.add_node("M_Near", x_metric=200.0, y_metric=0.0, z=810.0, on_path=False, node_type="terrain")
+    # Bariera gęstego lasu / stromego stoku oddzielająca śródleśną polanę Island_A <-> Island_B
+    G.add_node("Island_A", x_metric=300.0, y_metric=0.0, z=860.0, on_path=False, node_type="terrain")
+    G.add_node("Island_B", x_metric=400.0, y_metric=0.0, z=862.0, on_path=False, node_type="terrain")
+
+    def add_bi_edge(u, v, dist, dz, on_path, qa):
+        G.add_edge(u, v, distance_2d=dist, elevation_change=dz, on_path=on_path, quad_accessible=qa)
+        G.add_edge(v, u, distance_2d=dist, elevation_change=-dz, on_path=on_path, quad_accessible=qa)
+
+    add_bi_edge("T0", "T1", 100.0, 5.0, on_path=True, qa=True)
+    add_bi_edge("T1", "M_Near", 100.0, 5.0, on_path=False, qa=True)
+    # Bariera nieprzejezdna dla quada (stromy stok / gęsty las)
+    add_bi_edge("M_Near", "Island_A", 100.0, 50.0, on_path=False, qa=False)
+    # Odcięta wyspa płaskiego terenu - lokalnie miała True przed filtrem spójności
+    add_bi_edge("Island_A", "Island_B", 100.0, 2.0, on_path=False, qa=True)
+
+    pruned = TerrainGraphMapper._prune_disconnected_quad_edges(G)
+    assert pruned == 2
+
+    # Szlak oraz połączona z nim polana zachowują quad_accessible=True
+    assert G["T0"]["T1"]["quad_accessible"] is True
+    assert G["T1"]["M_Near"]["quad_accessible"] is True
+    # Odcięta wyspa ma teraz wyzerowane quad_accessible=False w obu kierunkach
+    assert G["Island_A"]["Island_B"]["quad_accessible"] is False
+    assert G["Island_B"]["Island_A"]["quad_accessible"] is False
+
+    routing = TerrainRoutingService(G)
+    assert routing.is_quad_accessible("T0", "M_Near") is True
+    assert routing.is_quad_accessible("T0", "Island_B") is False
+    with pytest.raises(nx.NetworkXNoPath):
+        routing.get_path("T0", "Island_B", is_quad=True)
+    # Pieszy ratownik nadal dociera na śródleśną polanę bez problemu
+    assert routing.get_path("T0", "Island_B", is_quad=False) == ["T0", "T1", "M_Near", "Island_A", "Island_B"]

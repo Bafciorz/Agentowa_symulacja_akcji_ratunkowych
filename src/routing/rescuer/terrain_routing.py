@@ -32,6 +32,7 @@ class TerrainRoutingService(AbstractRoutingService):
     QUAD_ACCESSIBLE_ATTR: str = "quad_accessible"
     MAX_BASE_SPEED_M_PER_MIN: float = 85.0
     MAX_OFF_PATH_QUAD_SLOPE_DEGREES: float = 15.0
+    MAX_OFF_PATH_QUAD_FOREST_DENSITY: float = 0.35
     PATH_CACHE_MAXSIZE: int = 50000
 
     def __init__(
@@ -308,7 +309,10 @@ class TerrainRoutingService(AbstractRoutingService):
             else:
                 _, _, _, slope_s = self._extract_geometry(u, v, edge_data)
                 slope_deg = abs(math.degrees(math.atan(slope_s)))
-            result = slope_deg <= self.max_quad_slope_deg
+            forest_density = float(edge_data.get("forest_density", 0.0))
+            result = (slope_deg <= self.max_quad_slope_deg) and (
+                forest_density <= self.MAX_OFF_PATH_QUAD_FOREST_DENSITY
+            )
 
         edge_data[self.QUAD_ACCESSIBLE_ATTR] = result
         return result
@@ -347,6 +351,31 @@ class TerrainRoutingService(AbstractRoutingService):
 
         const_attr = self.EDGE_CONSTANT_ATTR
         quad_attr = self.QUAD_ACCESSIBLE_ATTR
+
+        if is_quad:
+            # Błyskawiczne odrzucenie w O(1) bez uruchamiania A*, gdy z węzła startowego nie da się
+            # wyjechać quadem lub do węzła docelowego nie wchodzi żadna krawędź quad_accessible.
+            has_out_quad = False
+            for _, v_nbr, ed in self.graph.out_edges(origin, data=True):
+                qa = ed.get(quad_attr)
+                if qa is None:
+                    qa = self._compute_and_store_quad_accessible(origin, v_nbr, ed)
+                if qa:
+                    has_out_quad = True
+                    break
+            if not has_out_quad:
+                raise nx.NetworkXNoPath(f"Brak wyjazdu dla quada z węzła '{origin}'.")
+
+            has_in_quad = False
+            for u_nbr, _, ed in self.graph.in_edges(destination, data=True):
+                qa = ed.get(quad_attr)
+                if qa is None:
+                    qa = self._compute_and_store_quad_accessible(u_nbr, destination, ed)
+                if qa:
+                    has_in_quad = True
+                    break
+            if not has_in_quad:
+                raise nx.NetworkXNoPath(f"Węzeł docelowy '{destination}' jest nieosiągalny dla quada.")
 
         def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
             if is_quad:

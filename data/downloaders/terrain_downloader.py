@@ -11,10 +11,14 @@ from typing import Optional, Tuple, Dict, Any, List, cast
 from pathlib import Path
 
 import numpy as np
-import rasterio
 import geopandas as gpd
 import shapely.geometry as geom
 from pyproj import Transformer
+
+try:
+    import rasterio  # type: ignore[import-not-found, import-untyped]
+except ImportError:
+    rasterio = None
 
 PRESETS = {
     "gopr-gorce": {
@@ -142,6 +146,9 @@ class TerrainDownloader:
         dem_file = Path(dem_raster_path)
         if not dem_file.is_file():
             raise FileNotFoundError(f"Nie odnaleziono pliku NMT/DEM: {dem_raster_path}")
+
+        if rasterio is None:
+            raise RuntimeError("Wymagana jest biblioteka 'rasterio' do odczytu rastra DEM GeoTIFF.")
 
         print(f" -> Odczyt z modelu rzeźby terenu GeoTIFF: {dem_file.name}")
         with rasterio.open(str(dem_file)) as src:

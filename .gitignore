@@ -26,3 +26,4 @@ data/trails/*.html
 # macOS
 .DS_Store
 raport_postepu_2.tex
+data/water/gorce_water.geojson
