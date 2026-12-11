@@ -23,6 +23,10 @@ from src.core.stochastic_interface import (
     AbstractIncidentTypeSampler,
     AbstractSpatialSampler
 )
+from src.sar.coordination.lost_person_spec import (
+    AbstractLostPersonProfileSampler,
+    ISRIDLostPersonProfileSampler,
+)
 
 
 # ==============================================================================
@@ -323,6 +327,7 @@ class StochasticIncidentGenerator:
         arrival_process: Optional[AbstractArrivalProcess] = None,
         spatial_sampler: Optional[AbstractSpatialSampler] = None,
         type_sampler: Optional[AbstractIncidentTypeSampler] = None,
+        lost_person_sampler: Optional[AbstractLostPersonProfileSampler] = None,
         seed: Optional[int] = None,
         # Argumenty kompatybilności wstecznej:
         risk_model: Optional[GOPRHistoricalRiskModel] = None,
@@ -355,6 +360,11 @@ class StochasticIncidentGenerator:
             self.type_sampler = type_sampler
         else:
             self.type_sampler = GOPRTriageSampler.default_gopr(custom_weights=category_weights)
+
+        # 4. Oś profili osób zaginionych WiSAR (ISRID)
+        self.lost_person_sampler: AbstractLostPersonProfileSampler = (
+            lost_person_sampler if lost_person_sampler is not None else ISRIDLostPersonProfileSampler()
+        )
 
         self.incident_counter = 0
 

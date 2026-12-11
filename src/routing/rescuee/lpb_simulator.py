@@ -10,11 +10,8 @@ from src.routing.rescuer import TerrainRoutingService
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
 from src.routing.rescuee.energy_model import AbstractEnergyModel, PandolfEnergyModel
-from src.routing.rescuee.movement_policy import (
-    EdgeGeometry,
-    compute_direction_weight,
-    extract_edge_geometry,
-)
+from src.routing.rescuee.movement_policy import compute_direction_weight
+from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry
 from src.routing.rescuee.rescuee_state import (
     InjurySeverity,
     LostPersonCategory,

@@ -344,6 +344,14 @@ class GorceTrailRoutingService(AbstractRoutingService):
 
     get_travel_time = get_total_time
 
+    def is_quad_accessible(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+    ) -> bool:
+        """Sprawdza, czy pomiędzy `origin` a `destination` istnieje trasa przejezdna wyłącznie dla quada (`quad_accessible`)."""
+        raise NotImplementedError("Szablon metody GorceTrailRoutingService.is_quad_accessible do implementacji w Fazie 2.")
+
     def generate_interactive_map(
         self,
         output_path: str = "gorce_rescue_map.html",

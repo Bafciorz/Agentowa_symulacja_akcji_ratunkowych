@@ -84,3 +84,8 @@ class MockRoutingService(AbstractRoutingService):
         return total
 
     get_travel_time = get_total_time
+
+    def is_quad_accessible(self, origin: Union[int, str], destination: Union[int, str]) -> bool:
+        """W serwisie testowym MockRoutingService trasy pomiędzy węzłami są przejezdne dla quada."""
+        return True
+

@@ -1,34 +1,46 @@
+"""
+Sensor detekcji zaginionego na siatce terenu (`SearchConfig`, `SearchManager`).
+Odpowiada wyłącznie za fizykę wykrycia (promień widoczności, latarka, responsywność kategorii,
+szorstkość terenu i mnożnik szyku POD). Wybór kolejnych węzłów należy wyłącznie do strategii w `src.sar.tactics`.
+"""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
 import math
-from typing import Optional, Set, Union
+from typing import Optional, Union
+
 import networkx as nx
 import numpy as np
 
-from src.routing.rescuee.movement_policy import get_node_xy
 from src.routing.rescuee.rescuee_state import RescueeState
+from src.routing.terrain_geometry import get_node_xy
 from src.routing.weather_conditions import WeatherConditions
 
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """Parametry wykrywania zaginionego na siatce terenu (wg DECYZJE_ARCHITEKTONICZNE.md)."""
+    """Parametry wykrywania zaginionego na siatce terenu (wg DECYZJE_ARCHITEKTONICZNE.md i Koester 2014)."""
+
     day_detection_radius_m: float = 250.0
+    unresponsive_day_radius_m: float = 120.0
     fog_detection_radius_m: float = 100.0
+    flashlight_night_radius_m: float = 180.0
+    flashlight_pod_bonus: float = 0.15
     visibility_threshold_m: float = 50.0
     base_pod: float = 0.85
 
 
 class SearchManager:
     """
-    Logika przeszukiwania terenu (RescuerState.SEARCHING) i wykrywania zaginionego
-    na podstawie promienia widoczności, prawdopodobieństwa wykrycia (POD) i rzeźby dolin.
+    Sensor detekcji zaginionego na siatce terenu: oblicza dystans, promień wykrycia i efektywne `POD`.
     """
 
     def __init__(self, config: Optional[SearchConfig] = None):
         self.config = config or SearchConfig()
 
     def get_detection_radius_m(self, weather: Optional[WeatherConditions] = None) -> float:
-        """Zwraca promień wykrycia w metrach zależny od widoczności (250 m dzień / 100 m mgła)."""
+        """Zwraca bazowy promień wykrycia w metrach zależny od widoczności (250 m dzień / 100 m mgła)."""
         active_weather = weather if weather is not None else WeatherConditions()
         if active_weather.visibility_m < self.config.visibility_threshold_m:
             return float(self.config.fog_detection_radius_m)
@@ -40,7 +52,7 @@ class SearchManager:
         node_b: Union[int, str],
         graph: nx.DiGraph,
     ) -> float:
-        """Oblicza dystans euklidesowy [m] między dwoma węzłami na podstawie x_metric, y_metric."""
+        """Oblicza dystans euklidesowy [m] między dwoma węzłami na podstawie `x_metric`, `y_metric`."""
         if node_a not in graph:
             raise ValueError(f"Węzeł {node_a!r} nie istnieje w grafie.")
         if node_b not in graph:
@@ -58,6 +70,21 @@ class SearchManager:
             return float(edge_data.get("distance_2d", edge_data.get("distance_3d", math.inf)))
         return math.inf
 
+    def compute_effective_detection_params(
+        self,
+        rescuee_state: RescueeState,
+        graph: nx.DiGraph,
+        weather: Optional[WeatherConditions] = None,
+        pod_multiplier: float = 1.0,
+        respect_responsiveness: bool = True,
+    ) -> tuple[float, float]:
+        """
+        Jedno źródło obliczania pary `(effective_radius_m, effective_pod)` uwzględniającej
+        bazowy promień z `get_detection_radius_m`, latarkę `has_flashlight` w nocy/mgle,
+        responsywność głosową kategorii (`DEMENTIA`, `CHILD`, `IMMOBILIZED`) oraz mnożnik szyku STP.
+        """
+        raise NotImplementedError("Szablon metody compute_effective_detection_params do implementacji w Fazie 5.")
+
     def check_detection(
         self,
         rescuer_node: Union[int, str],
@@ -65,8 +92,13 @@ class SearchManager:
         graph: nx.DiGraph,
         weather: Optional[WeatherConditions] = None,
         rng: Optional[np.random.Generator] = None,
+        pod_multiplier: float = 1.0,
+        respect_responsiveness: bool = False,
     ) -> bool:
-        """Sprawdza czy dystans <= R_detect(weather) oraz czy nastąpiło wykrycie (POD)."""
+        """
+        Sprawdza czy dystans <= R_eff oraz czy nastąpiło probabilistyczne wykrycie (POD).
+        Docelowo w Fazie 5 deleguje wyliczanie `(R_eff, effective_pod)` bezpośrednio do `compute_effective_detection_params`.
+        """
         if rescuee_state.current_node is None:
             return False
 
@@ -87,69 +119,6 @@ class SearchManager:
         eta = max(1.0, float(target_data.get("eta_roughness", 1.0)))
         terrain_factor = 1.0 / math.sqrt(eta)
 
-        effective_pod = max(0.05, min(0.99, base_pod * vis_factor * terrain_factor))
+        effective_pod = max(0.05, min(0.99, base_pod * vis_factor * terrain_factor * max(pod_multiplier, 0.0)))
         local_rng = rng if rng is not None else np.random.default_rng()
         return bool(local_rng.random() < effective_pod)
-
-    def choose_search_step(
-        self,
-        current_node: Union[int, str],
-        lkp_node: Union[int, str],
-        visited_nodes: Set[Union[int, str]],
-        graph: nx.DiGraph,
-        rng: Optional[np.random.Generator] = None,
-    ) -> Optional[Union[int, str]]:
-        """
-        Wybiera kolejny węzeł przeszukiwania wokół LKP (preferując nieodwiedzone węzły w dół dolin).
-        """
-        if current_node not in graph:
-            raise ValueError(f"Węzeł {current_node!r} nie istnieje w grafie.")
-
-        neighbors = list(graph.successors(current_node))
-        if not neighbors:
-            return None
-
-        unvisited = [nb for nb in neighbors if nb not in visited_nodes]
-        candidates = unvisited if unvisited else neighbors
-
-        curr_z = self._node_elevation(graph.nodes[current_node])
-        scores = []
-        for nb in candidates:
-            edge_data = graph.get_edge_data(current_node, nb) or {}
-            nb_data = graph.nodes[nb]
-
-            delta_h = self._edge_delta_h(edge_data, curr_z, nb_data)
-            valley_w = 2.2 if delta_h < -1.0 else (1.3 if abs(delta_h) <= 1.0 else 0.5)
-
-            is_water = bool(
-                edge_data.get("is_stream", False)
-                or edge_data.get("near_water", False)
-                or nb_data.get("is_stream", False)
-                or nb_data.get("near_water", False)
-            )
-            water_w = 2.0 if is_water else 1.0
-
-            dist_lkp = self.calculate_distance_m(nb, lkp_node, graph) if lkp_node in graph else 0.0
-            lkp_w = 1.0 if not math.isfinite(dist_lkp) else 1.0 / (1.0 + dist_lkp / 500.0)
-
-            revisit_w = 1.0 if nb not in visited_nodes else 0.1
-            scores.append(max(1e-9, revisit_w * valley_w * water_w * lkp_w))
-
-        if rng is None:
-            best_idx = max(range(len(candidates)), key=lambda i: scores[i])
-            return candidates[best_idx]
-
-        total = sum(scores)
-        probs = [s / total for s in scores]
-        idx = int(rng.choice(len(candidates), p=probs))
-        return candidates[idx]
-
-    @staticmethod
-    def _node_elevation(node_data: dict) -> float:
-        return float(node_data.get("z", node_data.get("elevation", 0.0)))
-
-    @classmethod
-    def _edge_delta_h(cls, edge_data: dict, curr_z: float, nb_data: dict) -> float:
-        if "elevation_change" in edge_data:
-            return float(edge_data["elevation_change"])
-        return cls._node_elevation(nb_data) - curr_z

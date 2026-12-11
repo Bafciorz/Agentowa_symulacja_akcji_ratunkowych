@@ -1,15 +1,23 @@
+"""
+Fasada obiektu zaginionego turysty (`LostPerson`) dla modułu WiSAR / SimPy.
+Korzysta z jednego autorytatywnego silnika `AbstractLostPersonSimulator` (domyślnie `LPBLostPersonSimulator`),
+eliminując utrzymywanie równoległego starszego silnika `RescueeRoutingService` wewnątrz `LostPerson`.
+"""
+
+from __future__ import annotations
+
 from typing import Any, List, Optional, Union
+
 import networkx as nx
 import numpy as np
 
 from src.routing.rescuee import (
     AbstractLostPersonSimulator,
     InjurySeverity,
+    LPBLostPersonSimulator,
     LostPersonCategory,
     RescueeBehaviorState,
-    RescueeRoutingService,
     RescueeState,
-    StepResult,
 )
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
@@ -18,8 +26,8 @@ from src.routing.weather_conditions import WeatherConditions
 class LostPerson:
     """
     Cienka fasada (adapter) obiektu zaginionego turysty dla modułu SAR / SimPy.
-    Deleguje fizykę ruchu, budżet energetyczny Pandolfa i wybór kolejnych węzłów
-    do RescueeRoutingService / AbstractLostPersonSimulator oraz RescueeState.
+    Deleguje fizykę ruchu, budżet energetyczny Pandolfa, kontuzje i statystyki LPB
+    do jednego wstrzykniętego (lub domyślnie zbudowanego) `AbstractLostPersonSimulator`.
     """
 
     def __init__(
@@ -39,7 +47,16 @@ class LostPerson:
         lpb_simulator: Optional[AbstractLostPersonSimulator] = None,
     ):
         self.lost_delay_min = float(lost_delay_min)
-        self.lpb_simulator = lpb_simulator
+        if lpb_simulator is not None:
+            self.lpb_simulator: Optional[AbstractLostPersonSimulator] = lpb_simulator
+        elif graph is not None or (routing_service is not None and hasattr(routing_service, "graph")):
+            self.lpb_simulator = LPBLostPersonSimulator(
+                graph_or_path=graph,
+                routing_service=routing_service,
+            )
+        else:
+            self.lpb_simulator = None
+
         self.state = RescueeState(
             starting_node=lkp_node,
             initial_energy=energy,
@@ -51,11 +68,6 @@ class LostPerson:
             injury=injury,
             has_flashlight=has_flashlight,
             report_delay_min=self.lost_delay_min,
-        )
-        self._service: Optional[RescueeRoutingService] = (
-            RescueeRoutingService(graph_or_path=graph, routing_service=routing_service)
-            if (graph is not None or (routing_service is not None and hasattr(routing_service, "graph")))
-            else None
         )
 
     @property
@@ -136,16 +148,16 @@ class LostPerson:
     def path_history(self) -> List[Union[int, str]]:
         return self.state.path_history
 
-    def _get_service(
+    def _resolve_simulator(
         self,
         graph: Optional[nx.DiGraph] = None,
         routing_service: Optional[AbstractRoutingService] = None,
-    ) -> RescueeRoutingService:
+    ) -> LPBLostPersonSimulator:
         if graph is not None or routing_service is not None:
-            return RescueeRoutingService(graph_or_path=graph, routing_service=routing_service)
-        if self._service is not None:
-            return self._service
-        raise ValueError("Wymagany jest graf terenu (graph) lub serwis trasowania z atrybutem .graph.")
+            return LPBLostPersonSimulator(graph_or_path=graph, routing_service=routing_service)
+        if isinstance(self.lpb_simulator, LPBLostPersonSimulator):
+            return self.lpb_simulator
+        raise ValueError("Wymagany jest symulator LPBLostPersonSimulator, graf terenu lub routing_service z .graph.")
 
     def choose_next_node(
         self,
@@ -153,39 +165,9 @@ class LostPerson:
         weather: Optional[WeatherConditions] = None,
         rng: Optional[np.random.Generator] = None,
     ) -> Optional[Union[int, str]]:
-        """Wybiera kolejny węzeł na podstawie topografii, energii i pogody."""
-        service = self._get_service(graph=graph)
-        return service.choose_next_node(self.state, weather=weather, rng=rng)
-
-    def simulate_pre_report_movement(
-        self,
-        delay_min: Optional[float] = None,
-        graph: Optional[nx.DiGraph] = None,
-        routing_service: Optional[AbstractRoutingService] = None,
-        weather: Optional[WeatherConditions] = None,
-        rng: Optional[np.random.Generator] = None,
-    ) -> List[StepResult]:
-        """Symuluje przemieszczanie się zaginionego przed przyjęciem zgłoszenia."""
-        effective_delay = self.lost_delay_min if delay_min is None else delay_min
-        service = self._get_service(graph=graph, routing_service=routing_service)
-        return service.simulate_pre_report_movement(
-            self.state,
-            delay_min=effective_delay,
-            weather=weather,
-            rng=rng,
-        )
-
-    def wander_process(
-        self,
-        env: Any,
-        graph: Optional[nx.DiGraph] = None,
-        routing_service: Optional[AbstractRoutingService] = None,
-        weather: Optional[WeatherConditions] = None,
-        rng: Optional[np.random.Generator] = None,
-    ):
-        """Proces SimPy równoległego błądzenia zaginionego podczas trwania akcji."""
-        service = self._get_service(graph=graph, routing_service=routing_service)
-        return (yield from service.wander_process(env, self.state, weather=weather, rng=rng))
+        """Wybiera kolejny węzeł na podstawie pełnego modelu LPB (kategoria ISRID, woda, energia, pogoda)."""
+        simulator = self._resolve_simulator(graph=graph)
+        return simulator.choose_next_node(self.state, weather=weather, rng=rng)
 
     def resolve_final_location(
         self,
@@ -194,8 +176,8 @@ class LostPerson:
         rng: Optional[np.random.Generator] = None,
     ) -> Optional[RescueeState]:
         """
-        Wyznaczenie końcowego położenia i stanu osoby na moment wyruszenia patrolu
-        (`time_until_patrol_min`) poprzez wstrzyknięty AbstractLostPersonSimulator.
+        Jednorazowe wyznaczenie końcowego położenia i stanu osoby (*One-Shot LPB*) na moment dotarcia
+        patrolu (`time_until_patrol_min`) poprzez `AbstractLostPersonSimulator.predict_final_location`.
         """
         if self.lpb_simulator is None:
             return None
@@ -212,3 +194,22 @@ class LostPerson:
         if result_state is not None:
             self.state = result_state
         return result_state
+
+    def wander_process(
+        self,
+        env: Any,
+        graph: Optional[nx.DiGraph] = None,
+        routing_service: Optional[AbstractRoutingService] = None,
+        weather: Optional[WeatherConditions] = None,
+        rng: Optional[np.random.Generator] = None,
+    ):
+        """
+        Opcjonalny proces SimPy krokowego błądzenia oparty na `LPBLostPersonSimulator.step`
+        (zachowany dla scenariuszy ciągłych i testów integracyjnych SimPy).
+        """
+        simulator = self._resolve_simulator(graph=graph, routing_service=routing_service)
+        while self.state.is_mobile and not self.state.is_found:
+            step_result = simulator.step(self.state, weather=weather, rng=rng)
+            if step_result.action == "IMMOBILIZED" or step_result.travel_time_min <= 0.0:
+                break
+            yield env.timeout(step_result.travel_time_min)
