@@ -1,3 +1,4 @@
+from functools import lru_cache
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -28,17 +29,35 @@ class TerrainRoutingService(AbstractRoutingService):
     DEFAULT_STEEP_SLOPE_FACTOR: float = 1.0
 
     EDGE_CONSTANT_ATTR: str = "edge_time_constant_min"
+    QUAD_ACCESSIBLE_ATTR: str = "quad_accessible"
+    MAX_BASE_SPEED_M_PER_MIN: float = 85.0
+    MAX_OFF_PATH_QUAD_SLOPE_DEGREES: float = 15.0
+    MAX_OFF_PATH_QUAD_FOREST_DENSITY: float = 0.35
+    PATH_CACHE_MAXSIZE: int = 50000
 
-    def __init__(self, graph_or_path: Union[nx.DiGraph, str, Path]):
+    def __init__(
+        self,
+        graph_or_path: Union[nx.DiGraph, str, Path],
+        max_quad_slope_deg: Optional[float] = None,
+    ):
         if isinstance(graph_or_path, (str, Path)):
             from data.mappers.terrain_mapper import TerrainGraphMapper
 
-            mapper = TerrainGraphMapper()
-            self.graph: nx.DiGraph = mapper.load_graph(str(graph_or_path))
+            graph_path = Path(graph_or_path)
+            if graph_path.suffix.lower() in (".pkl", ".pickle"):
+                self.graph: nx.DiGraph = TerrainGraphMapper.load_pickle(graph_path)
+            else:
+                mapper = TerrainGraphMapper()
+                self.graph = mapper.load_graph(str(graph_path))
         elif isinstance(graph_or_path, nx.DiGraph):
             self.graph = graph_or_path
         else:
-            raise TypeError("Oczekiwano nx.DiGraph lub ścieżki do pliku grafu GraphML.")
+            raise TypeError("Oczekiwano nx.DiGraph lub ścieżki do pliku grafu (.pkl / .graphml).")
+
+        self.max_quad_slope_deg: float = (
+            float(max_quad_slope_deg) if max_quad_slope_deg is not None else self.MAX_OFF_PATH_QUAD_SLOPE_DEGREES
+        )
+        self._find_path_cached = lru_cache(maxsize=self.PATH_CACHE_MAXSIZE)(self._compute_astar_path)
 
     def _validate_and_get_edge(self, u: Union[int, str], v: Union[int, str]) -> Dict[str, Any]:
         """Sprawdza istnienie węzłów u, v oraz krawędzi u -> v."""
@@ -86,10 +105,11 @@ class TerrainRoutingService(AbstractRoutingService):
         v_base = (c / (1.0 + ((theta_deg - theta_0) / w) ** 2)) + d + e * theta_deg
         return max(v_base, 0.08)
 
-    def precompute_edge_constant(
+    def _compute_and_store_edge_constant(
         self,
         u: Union[int, str],
         v: Union[int, str],
+        edge_data: Dict[str, Any],
         on_path: bool = True,
         eta_roughness: float = 1.0,
         c: float = DEFAULT_C,
@@ -100,12 +120,6 @@ class TerrainRoutingService(AbstractRoutingService):
         off_path_factor: float = DEFAULT_OFF_PATH_FACTOR,
         steep_slope_factor: float = DEFAULT_STEEP_SLOPE_FACTOR,
     ) -> float:
-        """
-        Wylicza stałą czasową krawędzi u -> v [min] z geometrii (dist_3d, slope_ratio),
-        nawierzchni grafu (on_path, eta_roughness, steep_slope_factor) oraz krzywej Lorentza,
-        i zapisuje ją na krawędzi pod kluczem EDGE_CONSTANT_ATTR.
-        """
-        edge_data = self._validate_and_get_edge(u, v)
         _, _, dist_3d, slope_s = self._extract_geometry(u, v, edge_data)
 
         actual_on_path = bool(edge_data.get("on_path", on_path))
@@ -126,6 +140,44 @@ class TerrainRoutingService(AbstractRoutingService):
 
         return edge_time_constant
 
+    #nieużywane przy tworzeniu grafu, TerrainGraphMapper ma własną implementację
+    def precompute_edge_constant(
+        self,
+        u: Union[int, str],
+        v: Union[int, str],
+        on_path: bool = True,
+        eta_roughness: float = 1.0,
+        c: float = DEFAULT_C,
+        theta_0: float = DEFAULT_THETA_0,
+        w: float = DEFAULT_W,
+        d: float = DEFAULT_D,
+        e: float = DEFAULT_E,
+        off_path_factor: float = DEFAULT_OFF_PATH_FACTOR,
+        steep_slope_factor: float = DEFAULT_STEEP_SLOPE_FACTOR,
+    ) -> float:
+        """
+        Wylicza stałą czasową krawędzi u -> v [min] z geometrii (dist_3d, slope_ratio),
+        nawierzchni grafu (on_path, eta_roughness, steep_slope_factor) oraz krzywej Lorentza,
+        i zapisuje ją na krawędzi pod kluczem EDGE_CONSTANT_ATTR.
+        """
+        edge_data = self._validate_and_get_edge(u, v)
+        val = self._compute_and_store_edge_constant(
+            u,
+            v,
+            edge_data,
+            on_path=on_path,
+            eta_roughness=eta_roughness,
+            c=c,
+            theta_0=theta_0,
+            w=w,
+            d=d,
+            e=e,
+            off_path_factor=off_path_factor,
+            steep_slope_factor=steep_slope_factor,
+        )
+        self._find_path_cached.cache_clear()
+        return val
+
     def precompute_all_edges(
         self,
         on_path: bool = True,
@@ -140,10 +192,11 @@ class TerrainRoutingService(AbstractRoutingService):
     ) -> int:
         """Wylicza i zapisuje stałą czasową dla wszystkich krawędzi grafu. Zwraca ich liczbę."""
         count = 0
-        for u, v in self.graph.edges():
-            self.precompute_edge_constant(
+        for u, v, edge_data in self.graph.edges(data=True):
+            self._compute_and_store_edge_constant(
                 u,
                 v,
+                edge_data,
                 on_path=on_path,
                 eta_roughness=eta_roughness,
                 c=c,
@@ -155,6 +208,7 @@ class TerrainRoutingService(AbstractRoutingService):
                 steep_slope_factor=steep_slope_factor,
             )
             count += 1
+        self._find_path_cached.cache_clear()
         return count
 
     def get_edge_travel_time(
@@ -175,14 +229,14 @@ class TerrainRoutingService(AbstractRoutingService):
         if edge_constant is None:
             edge_constant = edge_data.get(self.EDGE_CONSTANT_ATTR)
             if edge_constant is None:
-                edge_constant = self.precompute_edge_constant(u, v)
+                edge_constant = self._compute_and_store_edge_constant(u, v, edge_data)
 
         if "distance_3d" in edge_data:
             dist_3d = float(edge_data["distance_3d"])
         else:
             _, _, dist_3d, _ = self._extract_geometry(u, v, edge_data)
 
-        k_env = weather.env_modifier if hasattr(weather, "env_modifier") else 1.0
+        k_env = weather.env_modifier if weather is not None else 1.0
         eff_speed_factor = max(speed_factor, 1e-6)
 
         total_modifier = k_env * eff_speed_factor
@@ -223,7 +277,7 @@ class TerrainRoutingService(AbstractRoutingService):
 
         k_terrain = 1.0 if actual_on_path else (off_path_factor / actual_roughness)
         k_steep = edge_steep if abs(slope_s) > 0.27 else 1.0
-        k_env = weather.env_modifier if hasattr(weather, "env_modifier") else 1.0
+        k_env = weather.env_modifier if weather is not None else 1.0
 
         eff_speed_factor = max(speed_factor, 1e-6)
         v_eff = max(v_base * k_terrain * k_steep * k_env * eff_speed_factor, 0.05)
@@ -231,23 +285,195 @@ class TerrainRoutingService(AbstractRoutingService):
         travel_time_sec = dist_3d / v_eff
         return travel_time_sec / 60.0
 
+    def _compute_and_store_quad_accessible(
+        self,
+        u: Union[int, str],
+        v: Union[int, str],
+        edge_data: Dict[str, Any],
+    ) -> bool:
+        """
+        Fallback dla małych grafów testowych bez prekomputowanego atrybutu quad_accessible:
+        - rzeki, zbiorniki wodne i potoki: False,
+        - szlaki i mosty (on_path == True): True,
+        - poza szlakiem (on_path == False): True tylko dla nachylenia <= self.max_quad_slope_deg (domyślnie 15°).
+        Zapisuje wynik na krawędzi pod kluczem QUAD_ACCESSIBLE_ATTR.
+        """
+        edge_type = str(edge_data.get("edge_type", ""))
+        if edge_type in ("river", "water_body", "stream") or bool(edge_data.get("is_stream", False)):
+            result = False
+        elif bool(edge_data.get("on_path", False)):
+            result = True
+        else:
+            if "slope_degrees" in edge_data:
+                slope_deg = abs(float(edge_data["slope_degrees"]))
+            else:
+                _, _, _, slope_s = self._extract_geometry(u, v, edge_data)
+                slope_deg = abs(math.degrees(math.atan(slope_s)))
+            forest_density = float(edge_data.get("forest_density", 0.0))
+            result = (slope_deg <= self.max_quad_slope_deg) and (
+                forest_density <= self.MAX_OFF_PATH_QUAD_FOREST_DENSITY
+            )
+
+        edge_data[self.QUAD_ACCESSIBLE_ATTR] = result
+        return result
+
+    def _compute_astar_path(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+        is_quad: bool = False,
+    ) -> Tuple[Union[int, str], ...]:
+        """Wewnętrzne wyznaczanie najkrótszej czasowo ścieżki A* (wynik jako krotka pod @lru_cache)."""
+        if origin == destination:
+            return (origin,)
+
+        nodes = self.graph.nodes
+        dest_data = nodes[destination]
+        use_coords = "x_metric" in dest_data and "y_metric" in dest_data
+        dest_x = float(dest_data["x_metric"]) if use_coords else 0.0
+        dest_y = float(dest_data["y_metric"]) if use_coords else 0.0
+        has_dest_z = use_coords and ("z" in dest_data)
+        dest_z = float(dest_data["z"]) if has_dest_z else 0.0
+        inv_max_speed = 1.0 / self.MAX_BASE_SPEED_M_PER_MIN
+        hypot = math.hypot
+
+        def heuristic(u: Any, _v: Any) -> float:
+            if not use_coords:
+                return 0.0
+            nu = nodes[u]
+            if "x_metric" not in nu or "y_metric" not in nu:
+                return 0.0
+            dx = float(nu["x_metric"]) - dest_x
+            dy = float(nu["y_metric"]) - dest_y
+            if has_dest_z and "z" in nu:
+                return hypot(dx, dy, float(nu["z"]) - dest_z) * inv_max_speed
+            return hypot(dx, dy) * inv_max_speed
+
+        const_attr = self.EDGE_CONSTANT_ATTR
+        quad_attr = self.QUAD_ACCESSIBLE_ATTR
+
+        if is_quad:
+            # Błyskawiczne odrzucenie w O(1) bez uruchamiania A*, gdy z węzła startowego nie da się
+            # wyjechać quadem lub do węzła docelowego nie wchodzi żadna krawędź quad_accessible.
+            has_out_quad = False
+            for _, v_nbr, ed in self.graph.out_edges(origin, data=True):
+                qa = ed.get(quad_attr)
+                if qa is None:
+                    qa = self._compute_and_store_quad_accessible(origin, v_nbr, ed)
+                if qa:
+                    has_out_quad = True
+                    break
+            if not has_out_quad:
+                raise nx.NetworkXNoPath(f"Brak wyjazdu dla quada z węzła '{origin}'.")
+
+            has_in_quad = False
+            for u_nbr, _, ed in self.graph.in_edges(destination, data=True):
+                qa = ed.get(quad_attr)
+                if qa is None:
+                    qa = self._compute_and_store_quad_accessible(u_nbr, destination, ed)
+                if qa:
+                    has_in_quad = True
+                    break
+            if not has_in_quad:
+                raise nx.NetworkXNoPath(f"Węzeł docelowy '{destination}' jest nieosiągalny dla quada.")
+
+        def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
+            if is_quad:
+                qa = data.get(quad_attr)
+                if qa is not None:
+                    if not qa:
+                        return None
+                elif not self._compute_and_store_quad_accessible(u, v, data):
+                    return None
+            elif data.get("edge_type") in ("river", "water_body"):
+                return None
+
+            val = data.get(const_attr)
+            if val is not None:
+                return float(val)
+            return self._compute_and_store_edge_constant(u, v, data)
+
+        path = nx.astar_path(
+            self.graph,
+            origin,
+            destination,
+            heuristic=heuristic,
+            weight=edge_weight,
+        )
+        return tuple(path)
+
+    def clear_path_cache(self) -> None:
+        """Czyści pamięć podręczną (@lru_cache) wyznaczonych ścieżek A*."""
+        self._find_path_cached.cache_clear()
+
+    def is_quad_accessible(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+    ) -> bool:
+        """Sprawdza, czy istnieje przejezdna dla quada trasa pomiędzy origin a destination."""
+        if origin not in self.graph or destination not in self.graph:
+            return False
+        if origin == destination:
+            return True
+        try:
+            path = self._find_path_cached(origin, destination, True)
+            return len(path) > 1
+        except (nx.NetworkXNoPath, nx.NodeNotFound, KeyError):
+            return False
+
     def get_path(
         self,
         origin: Union[int, str],
         destination: Union[int, str],
+        is_quad: bool = False,
         **kwargs
     ) -> List[Union[int, str]]:
-        """Zwraca ścieżkę od origin do destination (do implementacji A*)."""
-        pass
+        """
+        Zwraca optymalną czasowo ścieżkę od origin do destination wyznaczoną algorytmem A*
+        po prekomputowanych stałych czasowych krawędzi (edge_time_constant_min).
+        """
+        if origin not in self.graph:
+            raise KeyError(f"Węzeł startowy '{origin}' nie istnieje w grafie terenu.")
+        if destination not in self.graph:
+            raise KeyError(f"Węzeł docelowy '{destination}' nie istnieje w grafie terenu.")
+        if origin == destination:
+            return [origin]
+
+        return list(self._find_path_cached(origin, destination, bool(is_quad)))
 
     def get_total_time(
         self,
         origin: Union[int, str],
         destination: Union[int, str],
+        speed_factor: float = 1.0,
+        weather: Optional[WeatherConditions] = None,
+        is_quad: bool = False,
         **kwargs
     ) -> float:
-        """Zwraca łączny czas trasy na bazie get_path i get_edge_travel_time (do implementacji)."""
-        pass
+        """Zwraca łączny czas trasy [min] na bazie get_path i get_edge_travel_time."""
+        if origin not in self.graph:
+            raise KeyError(f"Węzeł startowy '{origin}' nie istnieje w grafie terenu.")
+        if destination not in self.graph:
+            raise KeyError(f"Węzeł docelowy '{destination}' nie istnieje w grafie terenu.")
+        if origin == destination:
+            return 0.0
+
+        path = self._find_path_cached(origin, destination, bool(is_quad))
+        if len(path) <= 1:
+            return 0.0
+
+        total_time = 0.0
+        for u, v in zip(path[:-1], path[1:]):
+            total_time += self.get_edge_travel_time(
+                u,
+                v,
+                weather=weather,
+                speed_factor=speed_factor,
+                is_quad=is_quad,
+                **kwargs,
+            )
+        return total_time
 
     # Alias dla zachowania zgodności
     get_travel_time = get_total_time

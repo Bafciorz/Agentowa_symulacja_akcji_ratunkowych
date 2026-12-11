@@ -104,14 +104,89 @@ def test_get_edge_travel_time_physics_and_math():
     assert t_bad_weather > t_flat
 
 
-def test_empty_methods_stubs():
+def test_astar_get_path_optimality_and_total_time():
+    """
+    Weryfikuje, że A* z heurystyką w minutach wybiera szybszy czasowo objazd szlakiem
+    zamiast krótszego geometrycznie skrótu poza szlakiem (zgodność z Dijkstrą)
+    oraz że działa @lru_cache i skalowanie czasu przez pogodę i speed_factor.
+    """
     G = nx.DiGraph()
-    G.add_edge("A", "B", distance_2d=100.0, elevation_change=0.0)
+    G.add_node("Start", x_metric=0.0, y_metric=0.0, z=800.0)
+    G.add_node("MidTrail", x_metric=120.0, y_metric=90.0, z=805.0)
+    G.add_node("Goal", x_metric=240.0, y_metric=0.0, z=810.0)
+
+    # Bezpośredni skrót na azymut poza szlakiem (240 m, ale duży opór eta_roughness=2.5)
+    G.add_edge("Start", "Goal", distance_2d=240.0, elevation_change=10.0, on_path=False, eta_roughness=2.5)
+    # Dłuższy geometrycznie szlak (150 m + 150 m = 300 m), ale po szlaku (on_path=True, eta=1.0)
+    G.add_edge("Start", "MidTrail", distance_2d=150.0, elevation_change=5.0, on_path=True, eta_roughness=1.0)
+    G.add_edge("MidTrail", "Goal", distance_2d=150.0, elevation_change=5.0, on_path=True, eta_roughness=1.0)
+
+    routing = TerrainRoutingService(G)
+    routing.precompute_all_edges()
+
+    path = routing.get_path("Start", "Goal")
+    assert path == ["Start", "MidTrail", "Goal"]
+    assert routing.get_path("Start", "Start") == ["Start"]
+    assert routing.get_total_time("Start", "Start") == 0.0
+
+    # Sprawdzenie działania @lru_cache
+    hits_before = routing._find_path_cached.cache_info().hits
+    assert routing.get_path("Start", "Goal") == ["Start", "MidTrail", "Goal"]
+    assert routing._find_path_cached.cache_info().hits == hits_before + 1
+
+    expected_time = (
+        routing.get_edge_travel_time("Start", "MidTrail")
+        + routing.get_edge_travel_time("MidTrail", "Goal")
+    )
+    assert routing.get_total_time("Start", "Goal") == pytest.approx(expected_time)
+    assert routing.get_travel_time("Start", "Goal", 2.0) == pytest.approx(expected_time / 2.0)
+
+    snow_weather = WeatherConditions(snow_cm=20.0)  # env_modifier = 0.5
+    assert routing.get_total_time("Start", "Goal", weather=snow_weather) == pytest.approx(expected_time / 0.5)
+
+
+def test_astar_quad_restrictions_trails_off_path_slopes_and_water():
+    """
+    Weryfikuje regułę quad_accessible:
+    - szlaki i mosty (on_path=True): zawsze True (nawet strome odcinki),
+    - poza szlakiem (on_path=False): True dla łagodnego nachylenia <= 15°, False powyżej 15°,
+    - wody i potoki (stream / river / water_body): zawsze False.
+    """
+    G = nx.DiGraph()
+    G.add_node("Base", x_metric=0.0, y_metric=0.0, z=700.0)
+    G.add_node("PeakTrail", x_metric=100.0, y_metric=0.0, z=760.0)
+    G.add_node("GentleMeadow", x_metric=170.0, y_metric=0.0, z=768.0)
+    G.add_node("SteepRavine", x_metric=170.0, y_metric=60.0, z=805.0)
+    G.add_node("StreamBed", x_metric=170.0, y_metric=-60.0, z=758.0)
+
+    # Stromy szlak (~31°), ale on_path=True -> quad_accessible=True
+    G.add_edge("Base", "PeakTrail", distance_2d=100.0, elevation_change=60.0, slope_degrees=30.96, on_path=True, edge_type="trail", eta_roughness=1.0)
+    # Łagodna polana poza szlakiem (~6.5° <= 15°) -> quad_accessible=True
+    G.add_edge("PeakTrail", "GentleMeadow", distance_2d=70.0, elevation_change=8.0, slope_degrees=6.52, on_path=False, edge_type="connector", eta_roughness=2.0)
+    # Stromy żleb poza szlakiem (~26° > 15°) -> quad_accessible=False
+    G.add_edge("PeakTrail", "SteepRavine", distance_2d=92.0, elevation_change=45.0, slope_degrees=26.06, on_path=False, edge_type="terrain", eta_roughness=2.5)
+    # Koryto potoku mimo łagodnego kąta (~1.2°) -> quad_accessible=False
+    G.add_edge("PeakTrail", "StreamBed", distance_2d=92.0, elevation_change=-2.0, slope_degrees=-1.25, on_path=False, edge_type="stream", is_stream=True, eta_roughness=2.5)
+
     routing = TerrainRoutingService(G)
 
-    # get_path i get_total_time są obecnie puste (zgodnie z poleceniem)
-    assert routing.get_path("A", "B") is None
-    assert routing.get_total_time("A", "B") is None
+    # 1. Szlak (nawet stromy) oraz łagodne zejście poza szlak (<= 15°) są przejezdne dla quada
+    assert routing.is_quad_accessible("Base", "PeakTrail") is True
+    assert routing.get_path("Base", "PeakTrail", is_quad=True) == ["Base", "PeakTrail"]
+    assert routing.is_quad_accessible("Base", "GentleMeadow") is True
+    assert routing.get_path("Base", "GentleMeadow", is_quad=True) == ["Base", "PeakTrail", "GentleMeadow"]
+
+    # 2. Stromy teren poza szlakiem (> 15°) jest dostępny pieszo, ale zablokowany dla quada
+    assert routing.get_path("Base", "SteepRavine", is_quad=False) == ["Base", "PeakTrail", "SteepRavine"]
+    assert routing.is_quad_accessible("Base", "SteepRavine") is False
+    with pytest.raises(nx.NetworkXNoPath):
+        routing.get_path("Base", "SteepRavine", is_quad=True)
+
+    # 3. Koryto potoku (is_stream=True) jest dostępne pieszo, ale zablokowane dla quada
+    assert routing.get_path("Base", "StreamBed", is_quad=False) == ["Base", "PeakTrail", "StreamBed"]
+    assert routing.is_quad_accessible("Base", "StreamBed") is False
+    with pytest.raises(nx.NetworkXNoPath):
+        routing.get_path("Base", "StreamBed", is_quad=True)
 
 
 def test_precompute_edge_constant_and_legacy_equivalence():
@@ -197,3 +272,96 @@ def test_graph_terrain_attributes_in_edge_constant():
         t_new = routing.get_edge_travel_time(u, v, weather=weather, speed_factor=1.15)
         t_legacy = routing.get_edge_travel_time_legacy(u, v, weather=weather, speed_factor=1.15)
         assert t_new == pytest.approx(t_legacy, rel=1e-12)
+
+
+def test_pickle_save_load_and_routing_service_init(tmp_path):
+    import pickle
+    from data.mappers.terrain_mapper import TerrainGraphMapper
+
+    mapper = TerrainGraphMapper(metric_crs="EPSG:2180")
+    sample_points = [
+        {"grid_i": 0, "grid_j": 0, "x": 20.0, "y": 49.5, "z": 800.0, "x_metric": 560000.0, "y_metric": 190000.0},
+        {"grid_i": 0, "grid_j": 1, "x": 20.0, "y": 49.51, "z": 810.0, "x_metric": 560000.0, "y_metric": 190100.0},
+        {"grid_i": 1, "grid_j": 0, "x": 20.01, "y": 49.5, "z": 850.0, "x_metric": 560100.0, "y_metric": 190000.0},
+    ]
+    G = mapper.build_network_graph(sample_points, metadata={"area_name": "Gorce Test", "step_meters": 100.0})
+
+    # Sprawdzenie prekomputacji quad_accessible przy budowie grafu (10m/100m = 5.7° <= 15° -> True; 50m/100m = 26.6° > 15° -> False)
+    assert G["N_0_0"]["N_0_1"]["quad_accessible"] is True
+    assert G["N_0_0"]["N_1_0"]["quad_accessible"] is False
+
+    pkl_file = tmp_path / "gorce_terrain_grid.pkl"
+    mapper.save_pickle(G, pkl_file)
+    assert pkl_file.is_file()
+
+    # Odczyt bezpośredni przez TerrainGraphMapper.load_pickle
+    loaded_G = TerrainGraphMapper.load_pickle(pkl_file)
+    assert loaded_G.number_of_nodes() == G.number_of_nodes()
+    assert loaded_G.number_of_edges() == G.number_of_edges()
+    assert loaded_G.graph["area_name"] == "Gorce Test"
+
+    # Bezpośrednie wczytywanie .pkl w TerrainRoutingService.__init__ (zarówno Path, jak i str)
+    routing_from_path = TerrainRoutingService(pkl_file)
+    routing_from_str = TerrainRoutingService(str(pkl_file))
+    u, v = next(iter(G.edges()))
+    assert routing_from_path.get_edge_travel_time(u, v) == pytest.approx(
+        routing_from_str.get_edge_travel_time(u, v)
+    )
+    assert routing_from_path.get_edge_travel_time(u, v) > 0.0
+
+    # Obsługa błędów dla nieistniejącego i niepoprawnego pliku .pkl
+    with pytest.raises(FileNotFoundError):
+        TerrainRoutingService(tmp_path / "missing.pkl")
+
+    invalid_pkl = tmp_path / "not_a_graph.pkl"
+    with open(invalid_pkl, "wb") as f:
+        pickle.dump({"not": "a_graph"}, f)
+    with pytest.raises(TypeError):
+        TerrainRoutingService(invalid_pkl)
+
+
+def test_prune_disconnected_quad_islands_from_trail_network():
+    """
+    Weryfikuje, że odizolowane płaskie polany otoczone barierą leśną / stromym żlebem
+    (niepołączone z główną siecią szlaków i baz GOPR) otrzymują quad_accessible=False
+    i są odrzucane w O(1) przez TerrainRoutingService.
+    """
+    from data.mappers.terrain_mapper import TerrainGraphMapper
+
+    G = nx.DiGraph()
+    # Główna sieć szlaków (z bazą) + przyległa łagodna polana M_Near
+    G.add_node("T0", x_metric=0.0, y_metric=0.0, z=800.0, on_path=True, node_type="trail")
+    G.add_node("T1", x_metric=100.0, y_metric=0.0, z=805.0, on_path=True, node_type="trail")
+    G.add_node("M_Near", x_metric=200.0, y_metric=0.0, z=810.0, on_path=False, node_type="terrain")
+    # Bariera gęstego lasu / stromego stoku oddzielająca śródleśną polanę Island_A <-> Island_B
+    G.add_node("Island_A", x_metric=300.0, y_metric=0.0, z=860.0, on_path=False, node_type="terrain")
+    G.add_node("Island_B", x_metric=400.0, y_metric=0.0, z=862.0, on_path=False, node_type="terrain")
+
+    def add_bi_edge(u, v, dist, dz, on_path, qa):
+        G.add_edge(u, v, distance_2d=dist, elevation_change=dz, on_path=on_path, quad_accessible=qa)
+        G.add_edge(v, u, distance_2d=dist, elevation_change=-dz, on_path=on_path, quad_accessible=qa)
+
+    add_bi_edge("T0", "T1", 100.0, 5.0, on_path=True, qa=True)
+    add_bi_edge("T1", "M_Near", 100.0, 5.0, on_path=False, qa=True)
+    # Bariera nieprzejezdna dla quada (stromy stok / gęsty las)
+    add_bi_edge("M_Near", "Island_A", 100.0, 50.0, on_path=False, qa=False)
+    # Odcięta wyspa płaskiego terenu - lokalnie miała True przed filtrem spójności
+    add_bi_edge("Island_A", "Island_B", 100.0, 2.0, on_path=False, qa=True)
+
+    pruned = TerrainGraphMapper._prune_disconnected_quad_edges(G)
+    assert pruned == 2
+
+    # Szlak oraz połączona z nim polana zachowują quad_accessible=True
+    assert G["T0"]["T1"]["quad_accessible"] is True
+    assert G["T1"]["M_Near"]["quad_accessible"] is True
+    # Odcięta wyspa ma teraz wyzerowane quad_accessible=False w obu kierunkach
+    assert G["Island_A"]["Island_B"]["quad_accessible"] is False
+    assert G["Island_B"]["Island_A"]["quad_accessible"] is False
+
+    routing = TerrainRoutingService(G)
+    assert routing.is_quad_accessible("T0", "M_Near") is True
+    assert routing.is_quad_accessible("T0", "Island_B") is False
+    with pytest.raises(nx.NetworkXNoPath):
+        routing.get_path("T0", "Island_B", is_quad=True)
+    # Pieszy ratownik nadal dociera na śródleśną polanę bez problemu
+    assert routing.get_path("T0", "Island_B", is_quad=False) == ["T0", "T1", "M_Near", "Island_A", "Island_B"]
