@@ -1344,6 +1344,7 @@ class TerrainGraphMapper:
                 edata["quad_accessible"] = False
                 pruned_edges += 1
 
+        G.graph["quad_single_component"] = True
         if pruned_edges > 0:
             print(
                 f"    -> Filtr spójności dróg quadowych z siecią szlaków/baz: wyłączono {pruned_edges:,} "
@@ -1850,6 +1851,8 @@ class TerrainGraphMapper:
                 G.graph["step_meters"] = float(G.graph["step_meters"])
             except (ValueError, TypeError):
                 pass
+        if "quad_single_component" in G.graph:
+            G.graph["quad_single_component"] = _parse_bool(G.graph["quad_single_component"], False)
 
         trail_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "trail" or d.get("on_path"))
         water_nodes = sum(1 for _, d in G.nodes(data=True) if d.get("node_type") == "water")

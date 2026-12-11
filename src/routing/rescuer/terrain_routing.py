@@ -317,6 +317,36 @@ class TerrainRoutingService(AbstractRoutingService):
         edge_data[self.QUAD_ACCESSIBLE_ATTR] = result
         return result
 
+    def _has_quad_endpoints(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+    ) -> bool:
+        """
+        Sprawdza lokalnie w O(1), czy z węzła origin wychodzi choć jedna krawędź przejezdna dla quada
+        oraz czy do węzła destination wchodzi choć jedna krawędź przejezdna dla quada.
+        """
+        quad_attr = self.QUAD_ACCESSIBLE_ATTR
+
+        has_out_quad = False
+        for _, v_nbr, ed in self.graph.out_edges(origin, data=True):
+            qa = ed.get(quad_attr)
+            if qa is None:
+                qa = self._compute_and_store_quad_accessible(origin, v_nbr, ed)
+            if qa:
+                has_out_quad = True
+                break
+        if not has_out_quad:
+            return False
+
+        for u_nbr, _, ed in self.graph.in_edges(destination, data=True):
+            qa = ed.get(quad_attr)
+            if qa is None:
+                qa = self._compute_and_store_quad_accessible(u_nbr, destination, ed)
+            if qa:
+                return True
+        return False
+
     def _compute_astar_path(
         self,
         origin: Union[int, str],
@@ -352,30 +382,8 @@ class TerrainRoutingService(AbstractRoutingService):
         const_attr = self.EDGE_CONSTANT_ATTR
         quad_attr = self.QUAD_ACCESSIBLE_ATTR
 
-        if is_quad:
-            # Błyskawiczne odrzucenie w O(1) bez uruchamiania A*, gdy z węzła startowego nie da się
-            # wyjechać quadem lub do węzła docelowego nie wchodzi żadna krawędź quad_accessible.
-            has_out_quad = False
-            for _, v_nbr, ed in self.graph.out_edges(origin, data=True):
-                qa = ed.get(quad_attr)
-                if qa is None:
-                    qa = self._compute_and_store_quad_accessible(origin, v_nbr, ed)
-                if qa:
-                    has_out_quad = True
-                    break
-            if not has_out_quad:
-                raise nx.NetworkXNoPath(f"Brak wyjazdu dla quada z węzła '{origin}'.")
-
-            has_in_quad = False
-            for u_nbr, _, ed in self.graph.in_edges(destination, data=True):
-                qa = ed.get(quad_attr)
-                if qa is None:
-                    qa = self._compute_and_store_quad_accessible(u_nbr, destination, ed)
-                if qa:
-                    has_in_quad = True
-                    break
-            if not has_in_quad:
-                raise nx.NetworkXNoPath(f"Węzeł docelowy '{destination}' jest nieosiągalny dla quada.")
+        if is_quad and not self._has_quad_endpoints(origin, destination):
+            raise nx.NetworkXNoPath(f"Brak przejazdu dla quada pomiędzy '{origin}' a '{destination}'.")
 
         def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
             if is_quad:
@@ -411,10 +419,17 @@ class TerrainRoutingService(AbstractRoutingService):
         origin: Union[int, str],
         destination: Union[int, str],
     ) -> bool:
-        """Sprawdza, czy istnieje przejezdna dla quada trasa pomiędzy origin a destination."""
+        """
+        Sprawdza, czy istnieje przejezdna dla quada trasa pomiędzy origin a destination.
+        Dla grafu z oczyszczonymi wyspami (quad_single_component=True) działa całkowicie w O(1) bez A*.
+        """
         if origin not in self.graph or destination not in self.graph:
             return False
         if origin == destination:
+            return True
+        if not self._has_quad_endpoints(origin, destination):
+            return False
+        if self.graph.graph.get("quad_single_component"):
             return True
         try:
             path = self._find_path_cached(origin, destination, True)

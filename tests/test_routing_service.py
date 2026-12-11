@@ -359,8 +359,11 @@ def test_prune_disconnected_quad_islands_from_trail_network():
     assert G["Island_B"]["Island_A"]["quad_accessible"] is False
 
     routing = TerrainRoutingService(G)
+    assert G.graph.get("quad_single_component") is True
     assert routing.is_quad_accessible("T0", "M_Near") is True
     assert routing.is_quad_accessible("T0", "Island_B") is False
+    # O(1): oba sprawdzenia is_quad_accessible wykonały się bez ani jednego uruchomienia A*!
+    assert routing._find_path_cached.cache_info().currsize == 0
     with pytest.raises(nx.NetworkXNoPath):
         routing.get_path("T0", "Island_B", is_quad=True)
     # Pieszy ratownik nadal dociera na śródleśną polanę bez problemu
