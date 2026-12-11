@@ -234,6 +234,7 @@ class BenchmarkDataset:
                 incident_type=inc.incident_type,
                 description=inc.description,
                 report_delay_min=inc.report_delay_min,
+                lost_person_spec=inc.lost_person_spec,
             )
             for inc in self.incidents
         ]
@@ -411,6 +412,8 @@ def _spawn_rescuers_for_rescue_base(
                     base_node=target_base_node,
                     routing_service=routing,
                     speed_factor=quad_speed_factor,
+                    foot_speed_factor=standard_speed_factor,
+                    has_permanent_quad=True,
                     is_volunteer=False,
                     base=base_obj,
                     quad_speed_factor=quad_speed_factor,
@@ -503,6 +506,7 @@ def run_simulation_evaluation(
                 incident_type=orig.incident_type,
                 description=orig.description,
                 report_delay_min=orig.report_delay_min,
+                lost_person_spec=orig.lost_person_spec,
             )
             for orig in benchmark_incidents
         ]
@@ -596,6 +600,8 @@ def run_simulation_evaluation(
                     base_node=base_node,
                     routing_service=routing,
                     speed_factor=resolved_quad_speed,
+                    foot_speed_factor=resolved_standard_speed,
+                    has_permanent_quad=True,
                     is_volunteer=False,
                     verbose=verbose,
                 )

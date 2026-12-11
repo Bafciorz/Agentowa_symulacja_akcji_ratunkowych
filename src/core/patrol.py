@@ -15,12 +15,17 @@ Odzwierciedla rzeczywiste procedury operacyjne Grupy Podhalańskiej GOPR:
 """
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from src.core.incident import Incident, Priority
 
 if TYPE_CHECKING:
+    from src.core.energy.energy_interface import AbstractMissionEnergyEstimator
+    from src.core.mobility.quad_interface import AbstractQuadMobilityController
     from src.core.rescuer import Rescuer
+    from src.routing.routing_interface import AbstractRoutingService
+    from src.routing.weather_conditions import WeatherConditions
+    from src.sar.coordination.group_step_coordinator import AbstractGroupStepCoordinator
 
 
 @dataclass(frozen=True)
@@ -99,7 +104,7 @@ class PatrolPolicy:
         min_patrol_size: int = 2,
         search_team_size: int = 3,
         stretcher_team_size: int = 4,
-        disable_quads: bool = True,
+        disable_quads: bool = False,
     ) -> "PatrolPolicy":
         """
         Realistyczny profil operacyjny Grupy Podhalańskiej GOPR:
@@ -123,7 +128,7 @@ class PatrolPolicy:
     def gopr_pairs(
         cls,
         min_patrol_size: int = 2,
-        disable_quads: bool = True,
+        disable_quads: bool = False,
     ) -> "PatrolPolicy":
         """
         Kompaktowy profil dwójek ratowniczych (każda akcja min. 2 osoby, w tym SEARCH i HIGH),
@@ -153,6 +158,18 @@ class PatrolGroup:
     incident_id: Optional[str] = None
     origin_base_node: Optional[Union[int, str]] = None
     sync_speed: bool = True
+    quad_controller: Optional["AbstractQuadMobilityController"] = None
+    step_coordinator: Optional["AbstractGroupStepCoordinator"] = None
+
+    @property
+    def leader(self) -> Optional["Rescuer"]:
+        """Dowódca / nawigator GPS patrolu (pierwszy członek grupy)."""
+        return self.members[0] if self.members else None
+
+    @property
+    def flankers(self) -> List["Rescuer"]:
+        """Skrzydłowi patrolu podążający w szyku za nawigatorem."""
+        return list(self.members[1:]) if len(self.members) > 1 else []
 
     @property
     def size(self) -> int:
@@ -164,10 +181,13 @@ class PatrolGroup:
 
     @property
     def group_speed_factor(self) -> float:
-        """Tempo marszu zwartej grupy dostosowane do najwolniejszego członka patrolu."""
+        """
+        Tempo marszu zwartej grupy dostosowane do najwolniejszego członka patrolu
+        (w Fazie 1 deleguje do `effective_group_speed_factor` ze zmęczeniem `K_fatigue`).
+        """
         if not self.members:
             return 1.0
-        return min(float(r.speed_factor) for r in self.members)
+        return min(float(r.foot_speed_factor) for r in self.members)
 
     @property
     def search_pod_multiplier(self) -> float:
@@ -201,3 +221,39 @@ class PatrolGroup:
             if getattr(rescuer, "patrol_group", None) is self:
                 rescuer.patrol_group = None
         self.members.clear()
+
+    def effective_group_speed_factor(
+        self,
+        now_min: Optional[float] = None,
+        include_fatigue: bool = True,
+    ) -> float:
+        """
+        Oblicza wspólny mnożnik prędkości całej grupy w chwili `now_min`, biorąc minimum
+        po wszystkich członkach z uwzględnieniem ich aktualnego zmęczenia `K_fatigue` i obciążenia.
+        """
+        raise NotImplementedError("Szablon metody effective_group_speed_factor do implementacji w Fazie 1.")
+
+    def estimate_eta(
+        self,
+        destination: Any,
+        sync_departure: bool = True,
+    ) -> float:
+        """
+        Autorytatywne wyznaczanie ETA [min] dla całej zwartej grupy (wspólna zbiórka w bazie,
+        wspólne tempo marszu oraz współdzielony stan quada `quad_controller`).
+        """
+        raise NotImplementedError("Szablon metody PatrolGroup.estimate_eta do implementacji w Fazie 2/3.")
+
+    def all_members_can_return_safely(
+        self,
+        now_min: float,
+        energy_estimator: "AbstractMissionEnergyEstimator",
+        routing_service: "AbstractRoutingService",
+        weather: Optional["WeatherConditions"] = None,
+    ) -> bool:
+        """
+        Sprawdza indywidualnie dla każdego członka grupy (uwzględniając jego własną masę niesionego sprzętu),
+        czy posiada bezpieczną rezerwę energii na powrót do bazy macierzystej.
+        """
+        raise NotImplementedError("Szablon metody all_members_can_return_safely do implementacji w Fazie 5.")
+

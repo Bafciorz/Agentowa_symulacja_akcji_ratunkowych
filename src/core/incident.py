@@ -29,6 +29,13 @@ class Incident:
     report_delay_min: float = 0.0
     stretcher_holder: Optional[str] = None
     aed_holder: Optional[str] = None
+    lkp_arrival_time: Optional[float] = None
+    is_evacuated: bool = False
+    evacuation_completed_time: Optional[float] = None
+    lost_person_spec: Optional[Any] = None
+    search_context: Optional[Any] = None
+    rescuer_roles: Dict[str, Any] = field(default_factory=dict)
+    equipment_ready_event: Optional[simpy.Event] = None
 
     arrival_events: List[simpy.Event] = field(default_factory=list)
     _rescuer_arrival_map: Dict[str, simpy.Event] = field(default_factory=dict)
@@ -80,3 +87,19 @@ class Incident:
         """
         self.init_events(env)
         return simpy.AllOf(env, self.arrival_events)
+
+    def register_victim_found(self, now_min: float) -> None:
+        """Ustawia właściwy `first_arrival_time` dla zgłoszenia `SEARCH` dokładnie w chwili fizycznego odnalezienia zaginionego."""
+        raise NotImplementedError("Szablon metody register_victim_found do implementacji w Fazie 5.")
+
+    def ensure_equipment_ready_event(self, env: simpy.Environment, already_satisfied: bool = False) -> simpy.Event:
+        """Inicjalizuje i zwraca zdarzenie SimPy oczekujące na dostarczenie wymaganego AED/noszy na miejsce wypadku."""
+        raise NotImplementedError("Szablon metody ensure_equipment_ready_event do implementacji w Fazie 3.")
+
+    def mark_equipment_ready(self, env: simpy.Environment) -> None:
+        """Odblokowuje `equipment_ready_event` po przybyciu zespołu posiadającego wymagany sprzęt."""
+        raise NotImplementedError("Szablon metody mark_equipment_ready do implementacji w Fazie 3.")
+
+    def release_preempted_rescuer(self, rescuer_id: str) -> None:
+        """Bezpiecznie usuwa wywłaszczonego ratownika z przypisań, ról, uchwytów sprzętu i niezrealizowanych slotów przybycia."""
+        raise NotImplementedError("Szablon metody release_preempted_rescuer do implementacji w Fazie 3.")
