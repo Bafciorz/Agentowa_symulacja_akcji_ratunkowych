@@ -1,0 +1,248 @@
+import pytest
+import simpy
+
+from src.core import (
+    Dispatcher,
+    Incident,
+    PatrolGroup,
+    PatrolPolicy,
+    Priority,
+    RescueBase,
+    RescueBaseCatalog,
+    Rescuer,
+    RescuerState,
+)
+from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation
+from src.routing import MockRoutingService, build_gorce_trails_graph
+
+
+def test_gopr_standard_policy_sizing_and_stp_pod_multiplier():
+    """
+    Weryfikacja procedur Grupy Podhalańskiej GOPR w PatrolPolicy.gopr_standard():
+    - LOW / CRITICAL -> min. dwójka ratownicza (2 os.),
+    - SEARCH -> Szybka Trójka Poszukiwawcza STP (3 os., mnożnik POD = 1.30x),
+    - HIGH -> zespół noszowy (4 os.).
+    """
+    policy = PatrolPolicy.gopr_standard()
+    assert policy.min_patrol_size == 2
+    assert policy.allow_solo_departure is False
+    assert policy.disable_quads is True
+
+    inc_low = Incident("W_LOW", target_node=3, priority=Priority.LOW, required_rescuers=1, incident_type="MINOR_INJURY")
+    inc_crit = Incident("W_CRIT", target_node=3, priority=Priority.CRITICAL, required_rescuers=1, incident_type="CRITICAL_CARDIAC")
+    inc_search = Incident("W_SAR", target_node=3, priority=Priority.MEDIUM, required_rescuers=1, incident_type="SEARCH")
+    inc_high = Incident("W_HIGH", target_node=3, priority=Priority.HIGH, required_rescuers=2, incident_type="MAJOR_TRAUMA")
+
+    assert policy.effective_required_rescuers(inc_low) == 2
+    assert policy.effective_required_rescuers(inc_crit) == 2
+    assert policy.effective_required_rescuers(inc_search) == 3
+    assert policy.effective_required_rescuers(inc_high) == 4
+
+    env = simpy.Environment()
+    routing = MockRoutingService()
+    r1 = Rescuer(env, "R1", base_node=0, routing_service=routing, speed_factor=1.2)
+    r2 = Rescuer(env, "R2", base_node=0, routing_service=routing, speed_factor=1.1)
+    r3 = Rescuer(env, "R3", base_node=0, routing_service=routing, speed_factor=1.0)
+
+    stp = PatrolGroup("PATROL_STP", members=[r1, r2, r3], sync_speed=True)
+    assert stp.size == 3
+    assert stp.group_speed_factor == pytest.approx(1.0)
+    assert stp.search_pod_multiplier == pytest.approx(1.30)
+
+
+def test_no_solo_departure_when_only_one_rescuer_is_free():
+    """
+    Zasada BHP dwójki ratowniczej: gdy w całej bazie wolny jest tylko 1 ratownik,
+    nie wychodzi samotnie w góry — zgłoszenie czeka w kolejce do skompletowania pary.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+
+    r1 = Rescuer(env, "GOPR_1", base_node=0, routing_service=routing)
+    r2 = Rescuer(env, "GOPR_2", base_node=0, routing_service=routing)
+    r3 = Rescuer(env, "GOPR_3", base_node=0, routing_service=routing)
+
+    dispatcher = Dispatcher(
+        env,
+        [r1, r2, r3],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_pairs(min_patrol_size=2, disable_quads=True),
+    )
+
+    inc1 = Incident("W_1", target_node=2, priority=Priority.LOW, required_rescuers=1, rescue_duration=10.0)
+    inc2 = Incident("W_2", target_node=3, priority=Priority.LOW, required_rescuers=1, rescue_duration=10.0)
+
+    def scenario():
+        dispatcher.handle_incident(inc1)  # Pobiera parę [GOPR_1, GOPR_2]; zostaje samotny GOPR_3
+        yield env.timeout(1.0)
+        dispatcher.handle_incident(inc2)  # GOPR_3 NIE może wyjść sam!
+
+    env.process(scenario())
+    env.run(until=2.0)
+
+    # W t=2.0: para idzie do W_1, a GOPR_3 siedzi bezpiecznie w bazie (IDLE), W_2 czeka w kolejce
+    assert len(inc1.assigned_rescuers) == 2
+    assert len(inc2.assigned_rescuers) == 0
+    assert inc2 in dispatcher.pending_incidents
+    assert r3.state == RescuerState.IDLE
+
+    # Po zakończeniu W_1 (6 min dojście + 10 min akcja = 16.0 min), para z W_1 może podjąć W_2 razem!
+    env.run(until=50.0)
+    assert inc1.is_resolved is True
+    assert inc2.is_resolved is True
+
+
+def test_prefer_same_base_synced_departure_and_synced_speed():
+    """
+    Weryfikacja:
+    1. Baza A (węzeł 0) jest bliżej celu (węzeł 1), ale ma tylko 1 ratownika.
+       Baza B (węzeł 3) ma pełną parę: zawodowego (speed=1.5) i ochotnika (speed=1.0, mob=5.0 min).
+    2. Dyspozytor wybiera zwartą parę z Bazy B zamiast samotnego ratownika z Bazy A.
+    3. Zawodowy czeka 5.0 min zbiórki w bazie na ochotnika, a następnie obaj idą równym
+       tempem najwolniejszego (1.0x): 2 krawędzie * 3.0 min = 6.0 min -> obaj docierają w t=11.0 min!
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+
+    r_solo = Rescuer(env, "GOPR_Solo_A", base_node=0, routing_service=routing, speed_factor=1.5, is_volunteer=False)
+    r_pro = Rescuer(env, "GOPR_Pro_B", base_node=3, routing_service=routing, speed_factor=1.5, is_volunteer=False)
+    r_vol = Rescuer(env, "GOPR_Vol_B", base_node=3, routing_service=routing, speed_factor=1.0, is_volunteer=True)
+
+    dispatcher = Dispatcher(
+        env,
+        [r_solo, r_pro, r_vol],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_pairs(min_patrol_size=2, disable_quads=True),
+    )
+
+    inc = Incident("W_Para_B", target_node=1, priority=Priority.LOW, required_rescuers=1, rescue_duration=10.0)
+    dispatcher.handle_incident(inc)
+
+    # Podczas zbiórki (t=3.0): obaj z bazy B są w MOBILIZING, samotny z bazy A zostaje IDLE
+    env.run(until=3.0)
+    assert r_solo.state == RescuerState.IDLE
+    assert r_pro.state == RescuerState.MOBILIZING
+    assert r_vol.state == RescuerState.MOBILIZING
+    assert r_pro.patrol_group is not None
+    assert r_pro.patrol_group is r_vol.patrol_group
+
+    # W t=10.9 (0.1 min przed dotarciem): obaj nadal EN_ROUTE razem (zawodowy nie wyprzedził ochotnika!)
+    env.run(until=10.9)
+    assert r_pro.state == RescuerState.EN_ROUTE
+    assert r_vol.state == RescuerState.EN_ROUTE
+
+    # W t=11.1 (5.0 mob + 6.0 marsz = 11.0 min): obaj jednocześnie ON_SCENE
+    env.run(until=11.1)
+    assert r_pro.state == RescuerState.ON_SCENE
+    assert r_vol.state == RescuerState.ON_SCENE
+    assert inc.first_arrival_time == pytest.approx(11.0)
+
+    # Po akcji (11 + 10 = 21) i wspólnym powrocie (6 min -> 27.0): obaj wracają razem do IDLE
+    env.run(until=27.2)
+    assert inc.is_resolved is True
+    assert r_pro.state == RescuerState.IDLE
+    assert r_vol.state == RescuerState.IDLE
+    assert r_pro.patrol_group is None
+    assert r_vol.patrol_group is None
+
+
+def test_group_preemption_redirects_entire_pair_atomically():
+    """
+    Weryfikacja wywłaszczania Triage w trybie dwójki ratowniczej:
+    dyspozytor nie rozrywa pary w połowie szlaku, lecz przekierowuje całą dwójkę razem do CRITICAL.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+
+    r1 = Rescuer(env, "GOPR_1", base_node=0, routing_service=routing, speed_factor=1.0)
+    r2 = Rescuer(env, "GOPR_2", base_node=0, routing_service=routing, speed_factor=1.0)
+    dispatcher = Dispatcher(
+        env,
+        [r1, r2],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_pairs(min_patrol_size=2, disable_quads=True),
+    )
+
+    inc_low = Incident("W_Kostka", target_node=5, priority=Priority.LOW, required_rescuers=1, rescue_duration=10.0)
+    inc_crit = Incident("W_NZK", target_node=0, priority=Priority.CRITICAL, required_rescuers=1, rescue_duration=10.0)
+
+    def scenario():
+        dispatcher.handle_incident(inc_low)
+        yield env.timeout(4.0)  # Po 4 min marszu (węzeł 1 + 1/3 krawędzi 1->2) wpływa NZK w węźle 0!
+        dispatcher.handle_incident(inc_crit)
+
+    env.process(scenario())
+    env.run(until=4.5)
+
+    # Cała para została przekierowana razem do W_NZK; W_Kostka wróciła do kolejki z 0 przypisanych osób
+    assert r1.current_incident is inc_crit
+    assert r2.current_incident is inc_crit
+    assert r1.patrol_group is not None and r1.patrol_group is r2.patrol_group
+    assert inc_low.assigned_rescuers == []
+    assert inc_low in dispatcher.pending_incidents
+
+    # Zawrót trwa dokładnie 4.0 min -> obaj docierają z powrotem do węzła 0 w t=8.0 min
+    env.run(until=8.1)
+    assert r1.state == RescuerState.ON_SCENE
+    assert r2.state == RescuerState.ON_SCENE
+    assert inc_crit.first_arrival_time == pytest.approx(8.0)
+
+
+def test_disable_quads_and_simulation_runner_integration():
+    """
+    Weryfikacja:
+    1. disable_quads=True blokuje pobieranie quadów z garażu bazy (czysty model pieszy).
+    2. run_simulation_evaluation obsługuje patrol_policy (w tym Szybką Trójkę STP i zespoły noszowe).
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+    base = RescueBase(
+        base_id="Baza_Test",
+        name="Baza Test",
+        lat=49.5428,
+        lon=20.1116,
+        node_id=0,
+        professionals=2,
+        quads=2,
+    )
+    base.reset_runtime_resources(env)
+
+    r1 = Rescuer(env, "P1", routing_service=routing, speed_factor=1.0, base=base)
+    r2 = Rescuer(env, "P2", routing_service=routing, speed_factor=1.0, base=base)
+    dispatcher = Dispatcher(
+        env,
+        [r1, r2],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_pairs(min_patrol_size=2, disable_quads=True),
+    )
+
+    inc = Incident("W_Foot", target_node=2, priority=Priority.LOW, rescue_duration=5.0)
+    dispatcher.handle_incident(inc)
+    env.run(until=2.0)
+
+    assert base.available_quads == 2  # Żaden quad nie został pobrany
+    assert r1.is_using_quad is False
+    assert r2.is_using_quad is False
+
+    # Test end-to-end w simulation_runner na grafie Gorców z katalogiem baz i polityką par pieszych
+    catalog = RescueBaseCatalog.load_default()
+    catalog.snap_all_to_graph(build_gorce_trails_graph())
+    bases = catalog.build_configuration(
+        {
+            "Schronisko_Turbacz": {"professionals": 4},
+            "Kowaniec_NowyTarg": {"professionals": 2, "volunteers": 2},
+        }
+    )
+    dataset = BenchmarkDataset.generate(num_incidents=6, seed=42, peak_mean=25.0)
+    res_pairs = run_simulation_evaluation(
+        allocation=bases,
+        benchmark_incidents=dataset,
+        patrol_policy=PatrolPolicy.gopr_standard(
+            min_patrol_size=2,
+            search_team_size=3,
+            stretcher_team_size=4,
+            disable_quads=True,
+        ),
+    )
+    assert res_pairs.total_incidents == 6
+    assert res_pairs.resolved_count >= 1
