@@ -1,5 +1,5 @@
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import simpy
 
@@ -7,6 +7,13 @@ from src.core.incident import Incident, Priority
 from src.core.patrol import PatrolGroup, PatrolPolicy
 from src.core.rescuer import Rescuer, RescuerState
 from src.routing.routing_interface import AbstractRoutingService
+
+if TYPE_CHECKING:
+    from src.core.base import RescueBase
+    from src.core.dispatch.eligibility_interface import (
+        AbstractDispatchEligibilityEvaluator,
+        EligibilityVerdict,
+    )
 
 
 class Dispatcher:
@@ -17,10 +24,12 @@ class Dispatcher:
         routing_service: AbstractRoutingService,
         patrol_policy: Optional[PatrolPolicy] = None,
         min_group_size: Optional[int] = None,
+        eligibility_evaluator: Optional["AbstractDispatchEligibilityEvaluator"] = None,
     ):
         self.env = env
         self.rescuers = rescuers
         self.routing_service = routing_service
+        self.eligibility_evaluator: Optional["AbstractDispatchEligibilityEvaluator"] = eligibility_evaluator
 
         if patrol_policy is not None:
             self.patrol_policy = patrol_policy
@@ -476,3 +485,46 @@ class Dispatcher:
                     return True
 
         return rescuer.current_incident is not None
+
+    # ------------------------------------------------------------------
+    # Szablony metod walidacji energii, sprzętu i rotacji zmian (Fazy 3–5)
+    # ------------------------------------------------------------------
+
+    def get_operating_bases(self) -> List["RescueBase"]:
+        """
+        Zwraca unikalną listę **działających (`base.is_active == True`)** obiektów `RescueBase`
+        w bieżącym scenariuszu (wykorzystywana m.in. przez `EvacuationPolicy.build_evacuation_plan`).
+        """
+        raise NotImplementedError("Szablon metody get_operating_bases do implementacji w Fazie 3/4.")
+
+    def _evaluate_candidate_clusters(
+        self,
+        available: List[Rescuer],
+        incident: Incident,
+    ) -> List[Tuple[List[Rescuer], "EligibilityVerdict"]]:
+        """Grupuje wolnych ratowników wg lokalizacji i ocenia każdy zespół przez `DispatchEligibilityEvaluator`."""
+        raise NotImplementedError("Szablon metody _evaluate_candidate_clusters do implementacji w Fazie 3.")
+
+    def _dispatch_first_responder_and_equipment_team(
+        self,
+        trail_unit: List[Rescuer],
+        equipped_base_unit: List[Rescuer],
+        incident: Incident,
+    ) -> int:
+        """
+        Wysyła równolegle szybki patrol ze szlaku jako `FIRST_RESPONDER` (stabilizacja/RKO)
+        oraz zespół ze stacji posiadającej brakujące AED/nosze jako `EQUIPMENT_SUPPORT`.
+        """
+        raise NotImplementedError("Szablon metody _dispatch_first_responder_and_equipment_team do implementacji w Fazie 3.")
+
+    def request_search_shift_handover(
+        self,
+        incident: Incident,
+        departing_group: PatrolGroup,
+    ) -> None:
+        """
+        Obsługuje zgłoszenie podmiany zmiany (*shift handover*), gdy patrol w `SEARCHING`
+        osiąga granicę bezpiecznej rezerwy energetycznej na powrót do bazy.
+        """
+        raise NotImplementedError("Szablon metody request_search_shift_handover do implementacji w Fazie 5.")
+

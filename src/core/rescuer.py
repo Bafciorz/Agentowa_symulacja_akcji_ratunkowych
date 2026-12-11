@@ -1,7 +1,6 @@
 import enum
 from typing import TYPE_CHECKING, Union, Any, Generator, Optional
 
-import networkx as nx
 import simpy
 from simpy import Timeout
 
@@ -10,6 +9,9 @@ from src.routing.routing_interface import AbstractRoutingService
 
 if TYPE_CHECKING:
     from src.core.base import RescueBase
+    from src.core.energy.energy_interface import AbstractRescuerEnergyTracker
+    from src.core.evacuation.evacuation_interface import AbstractEvacuationPolicy
+    from src.core.mobility.quad_interface import AbstractQuadMobilityController
     from src.core.patrol import PatrolGroup
 
 
@@ -18,8 +20,9 @@ class RescuerState(enum.Enum):
     MOBILIZING = "MOBILIZING" #ubieranie sie itd
     EN_ROUTE = "EN_ROUTE" #idzie szlakiem do wypadku
     ON_SCENE = "ON_SCENE" #udziela pomocy
-    RETURNING = "RETURNING" #wraca z akcji
-    SEARCHING = "SEARCHING" #jest w trakcie poszukiwan
+    EVACUATING = "EVACUATING" #transportuje poszkodowanego do bazy przekazania PRM
+    RETURNING = "RETURNING" #wraca z akcji bez poszkodowanego
+    SEARCHING = "SEARCHING" #jest w trakcie poszukiwan WiSAR
 
 class Rescuer:
     def __init__(
@@ -32,6 +35,11 @@ class Rescuer:
         is_volunteer: bool = False,
         base: Optional["RescueBase"] = None,
         quad_speed_factor: float = 2.6,
+        foot_speed_factor: Optional[float] = None,
+        has_permanent_quad: bool = False,
+        energy_tracker: Optional["AbstractRescuerEnergyTracker"] = None,
+        quad_controller: Optional["AbstractQuadMobilityController"] = None,
+        evacuation_policy: Optional["AbstractEvacuationPolicy"] = None,
     ):
         if routing_service is None:
             raise ValueError("Wymagane jest przekazanie routing_service do obiektu Rescuer.")
@@ -48,12 +56,19 @@ class Rescuer:
         self.current_node = resolved_base_node
         self.routing_service = routing_service
         self.speed_factor = speed_factor
+        self.foot_speed_factor: float = (
+            float(foot_speed_factor) if foot_speed_factor is not None else float(speed_factor)
+        )
         self.quad_speed_factor = quad_speed_factor
+        self.has_permanent_quad: bool = bool(has_permanent_quad)
         self.is_volunteer = is_volunteer
         self.disable_quads: bool = False
         self._using_base_quad: bool = False
         self._carrying_stretcher: bool = False
         self._carrying_aed: bool = False
+        self.energy_tracker: Optional["AbstractRescuerEnergyTracker"] = energy_tracker
+        self._solo_quad_controller: Optional["AbstractQuadMobilityController"] = quad_controller
+        self.evacuation_policy: Optional["AbstractEvacuationPolicy"] = evacuation_policy
 
         self.state: RescuerState = RescuerState.IDLE
         self.current_incident: Incident | None = None
@@ -68,11 +83,27 @@ class Rescuer:
         self.dispatcher: Any = None
 
     @property
+    def active_quad_controller(self) -> Optional["AbstractQuadMobilityController"]:
+        """
+        Jedno źródło prawdy o stanie quada: zwraca współdzielony kontroler `patrol_group.quad_controller`,
+        gdy ratownik działa w grupie, lub jego indywidualny kontroler `_solo_quad_controller` w trybie solo.
+        """
+        if self.patrol_group is not None and self.patrol_group.quad_controller is not None:
+            return self.patrol_group.quad_controller
+        return self._solo_quad_controller
+
+    @property
     def is_using_quad(self) -> bool:
-        """Czy ratownik porusza się obecnie quadem (przydzielonym z garażu bazy lub na stałe)."""
+        """
+        Czy ratownik porusza się obecnie na quadzie (jedno źródło prawdy: współdzielony
+        `active_quad_controller.is_mounted`, z fallbackiem dla trybu bez wstrzykniętego kontrolera).
+        """
         if self.disable_quads:
             return False
-        return self._using_base_quad or (self.speed_factor >= self.quad_speed_factor - 1e-6)
+        controller = self.active_quad_controller
+        if controller is not None:
+            return controller.is_mounted
+        return self._using_base_quad or self.has_permanent_quad or (self.speed_factor >= self.quad_speed_factor - 1e-6)
 
     @property
     def has_stretcher(self) -> bool:
@@ -88,53 +119,15 @@ class Rescuer:
     def effective_speed_factor(self) -> float:
         """
         Bieżący mnożnik prędkości uwzględniający:
-        - ewentualne pobranie quada z bazy (gdy quady nie są wyłączone),
-        - zsynchronizowane tempo marszu zwartej grupy ratowniczej (najwolniejszy członek patrolu).
+        - ewentualną jazdę na quadzie (gdy quady nie są wyłączone),
+        - zsynchronizowane tempo marszu zwartej grupy ratowniczej (`PatrolGroup`),
+        - prędkość pieszą `foot_speed_factor` po zsiadaniu z quada.
         """
-        if not self.disable_quads and self._using_base_quad:
-            return max(self.speed_factor, self.quad_speed_factor)
+        if not self.disable_quads and self.is_using_quad:
+            return max(self.foot_speed_factor, self.quad_speed_factor)
         if self.patrol_group is not None and self.patrol_group.sync_speed:
             return self.patrol_group.group_speed_factor
-        return self.speed_factor
-
-    def _can_use_quad_for(self, destination: Any) -> bool:
-        """
-        Sprawdza, czy cel jest osiągalny z bieżącego węzła po krawędziach dostępnych dla quada
-        (atrybut `quad_accessible`, z fallbackiem do `on_path`).
-        """
-        if destination == self.current_node:
-            return False
-
-        if hasattr(self.routing_service, "is_quad_accessible"):
-            return bool(self.routing_service.is_quad_accessible(self.current_node, destination))
-
-        graph = getattr(self.routing_service, "graph", None)
-        if graph is None:
-            return True
-
-        if self.current_node not in graph or destination not in graph:
-            return False
-
-        try:
-            path = self.routing_service.get_path(
-                self.current_node,
-                destination,
-                speed_factor=max(self.speed_factor, self.quad_speed_factor),
-                is_quad=True,
-            )
-        except (nx.NetworkXNoPath, nx.NodeNotFound, ValueError, KeyError):
-            return False
-
-        if not path or len(path) <= 1:
-            return False
-
-        for u, v in zip(path[:-1], path[1:]):
-            edge_data = graph.get_edge_data(u, v)
-            if edge_data is None:
-                return False
-            if not bool(edge_data.get("quad_accessible", edge_data.get("on_path", True))):
-                return False
-        return True
+        return self.foot_speed_factor
 
     def _checkout_base_equipment(self, incident: Incident) -> None:
         """
@@ -153,7 +146,8 @@ class Rescuer:
         if (
             not self.disable_quads
             and not self.is_using_quad
-            and self._can_use_quad_for(incident.target_node)
+            and incident.target_node != self.current_node
+            and self.routing_service.is_quad_accessible(self.current_node, incident.target_node)
             and self.base.checkout_quad()
         ):
             self._using_base_quad = True
@@ -240,7 +234,8 @@ class Rescuer:
             and self._mid_edge is None
             and self.base is not None
             and self.base.available_quads > 0
-            and self._can_use_quad_for(destination)
+            and destination != self.current_node
+            and self.routing_service.is_quad_accessible(self.current_node, destination)
         )
         if speed_override is not None:
             est_speed = float(speed_override)
@@ -493,3 +488,35 @@ class Rescuer:
                 continue
             # Jeśli baza osiągnięta i brak zadań -> proces kończy bieg
             break
+
+    # ------------------------------------------------------------------
+    # Szablony metod fazowych docelowego cyklu życia (Fazy 2–5 wg SOLID)
+    # ------------------------------------------------------------------
+
+    def _execute_on_scene_phase(self, incident: Incident) -> Generator[simpy.Event, Any, bool]:
+        """
+        Realizuje działania medyczne Trybu A na miejscu wypadku (`ON_SCENE`): oczekiwanie na sprzęt
+        (`equipment_ready_event` dla `FIRST_RESPONDER`), zbiórkę zespołu, wydatek energii pracy i oznaczenie `is_resolved`.
+        """
+        raise NotImplementedError("Szablon metody _execute_on_scene_phase do implementacji w Fazie 3/4.")
+
+    def _execute_search_phase(self, incident: Incident) -> Generator[simpy.Event, Any, bool]:
+        """
+        Realizuje fazę `RescuerState.SEARCHING` (Tryb B WiSAR) po dotarciu do LKP:
+        koordynacja Lider–Skrzydłowi, dobór taktyki pod kategorię `LostPerson`, detekcja i *shift handover*.
+        """
+        raise NotImplementedError("Szablon metody _execute_search_phase do implementacji w Fazie 5.")
+
+    def _execute_evacuation_phase(self, incident: Incident) -> Generator[Timeout, Any, bool]:
+        """
+        Realizuje nieprzerywalną fazę `RescuerState.EVACUATING` (`STRETCHER` lub `ASSISTED_WALK`)
+        do najbliższej działającej bazy z dojazdem karetki (`has_ambulance_access == True`).
+        """
+        raise NotImplementedError("Szablon metody _execute_evacuation_phase do implementacji w Fazie 4.")
+
+    def _execute_return_phase(self) -> Generator[Timeout, Any, bool]:
+        """
+        Realizuje fazę powrotu `RescuerState.RETURNING` do macierzystej stacji `base_node`
+        (wraz z odbiorem ewentualnego zaparkowanego quada z `parked_at_node`).
+        """
+        raise NotImplementedError("Szablon metody _execute_return_phase do implementacji w Fazie 2/4.")

@@ -10,6 +10,7 @@ Moduł Routing:
 
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.mock_routing import MockRoutingService
+from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry, get_node_xy
 from src.routing.weather_conditions import WeatherConditions
 from src.routing.gorce_trails_network import (
     GorceTrailRoutingService,
@@ -18,9 +19,19 @@ from src.routing.gorce_trails_network import (
 )
 
 try:
-    from src.routing.rescuer import TerrainRoutingService
+    from src.routing.rescuer import (
+        AbstractQuadRoutePlanner,
+        QuadRouteConfig,
+        QuadRoutePlan,
+        QuadRoutePlanner,
+        TerrainRoutingService,
+    )
 except ImportError:
     TerrainRoutingService = None
+    QuadRouteConfig = None
+    QuadRoutePlan = None
+    AbstractQuadRoutePlanner = None
+    QuadRoutePlanner = None
 
 try:
     from src.routing.rescuee import (
@@ -48,7 +59,14 @@ except ImportError:
 __all__ = [
     "AbstractRoutingService",
     "MockRoutingService",
+    "EdgeGeometry",
+    "extract_edge_geometry",
+    "get_node_xy",
     "TerrainRoutingService",
+    "QuadRouteConfig",
+    "QuadRoutePlan",
+    "AbstractQuadRoutePlanner",
+    "QuadRoutePlanner",
     "WeatherConditions",
     "GorceTrailRoutingService",
     "build_gorce_trails_graph",

@@ -59,3 +59,15 @@ class AbstractRoutingService(ABC):
         Alias zachowujący pełną kompatybilność z silnikiem symulacji i dyspozytorem.
         """
         return self.get_total_time(origin, destination, **kwargs)
+
+    def is_quad_accessible(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+    ) -> bool:
+        """
+        Sprawdza, czy istnieje przejezdna wyłącznie dla quada trasa (lub bezpośrednia krawędź)
+        pomiędzy `origin` a `destination` (`quad_accessible == True`).
+        """
+        raise NotImplementedError("Szablon metody is_quad_accessible do implementacji w Fazie 2.")
+

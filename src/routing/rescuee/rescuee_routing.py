@@ -11,8 +11,8 @@ from src.routing.rescuee.energy_model import AbstractEnergyModel, PandolfEnergyM
 from src.routing.rescuee.movement_policy import (
     AbstractMovementPolicy,
     TerrainEnergyMovementPolicy,
-    extract_edge_geometry,
 )
+from src.routing.terrain_geometry import extract_edge_geometry
 from src.routing.rescuee.rescuee_state import (
     RescueeBehaviorState,
     RescueeState,
@@ -36,13 +36,9 @@ class _PlannedStep:
 
 class RescueeRoutingService:
     """
-    Serwis ruchu i budżetu energetycznego osoby zaginionej (rescuee) na grafie terenu.
-
-    Zaprojektowany analogicznie do TerrainRoutingService (SOLID + KISS):
-    - Współpracuje z dowolnym grafem DEM lub grafem szlaków Gorców (nx.DiGraph / GraphML),
-    - Deleguje czas pokonania pojedynczej krawędzi do wstrzykniętego AbstractRoutingService,
-    - Naliczanie zużycia energii realizuje przez AbstractEnergyModel (domyślnie Pandolf 1977),
-    - Wybór kolejnego węzła deleguje do AbstractMovementPolicy (teren, nachylenie, zmęczenie).
+    Lekki serwis krokowego ruchu i budżetu energetycznego osoby zaginionej (legacy v1 zachowany
+    dla kompatybilności z `tests/test_rescuee_routing.py`; pełnym silnikiem WiSAR z 6 kategoriami ISRID,
+    wodą i kontuzjami wykorzystywanym przez `LostPerson` jest `LPBLostPersonSimulator`).
     """
 
     def __init__(
