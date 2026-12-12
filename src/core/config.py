@@ -16,6 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import networkx as nx
 import numpy as np
 
 from src.core.base import RescueBase, RescueBaseCatalog
@@ -28,6 +29,7 @@ from src.core.stochastic_generator import (
     NodeNetworkSpatialSampler,
     PoissonArrivalProcess,
     StochasticIncidentGenerator,
+    TerrainSpatialSampler,
 )
 from src.core.stochastic_interface import (
     AbstractArrivalProcess,
@@ -314,7 +316,19 @@ class SpatialConfig:
             search_weights=dict(self.search_node_weights) if self.search_node_weights else None,
         )
 
-    def build_spatial_sampler(self) -> NodeNetworkSpatialSampler:
+    def build_spatial_sampler(
+        self,
+        graph: Optional[nx.DiGraph] = None,
+        prefer_trails: bool = True,
+    ) -> AbstractSpatialSampler:
+        if graph is not None:
+            return TerrainSpatialSampler(
+                graph=graph,
+                trail_hotspots=self.trail_hotspots,
+                search_hotspots=self.search_hotspots,
+                background_trail_probability=self.background_trail_probability,
+                prefer_trails=prefer_trails,
+            )
         return NodeNetworkSpatialSampler(risk_model=self.build_risk_model())
 
     def to_dict(self) -> Dict[str, Any]:
@@ -671,23 +685,34 @@ class SimulationConfig:
         """Buduje model wag przestrzennych GOPR."""
         return self.spatial.build_risk_model()
 
-    def build_spatial_sampler(self) -> NodeNetworkSpatialSampler:
-        """Buduje domyślny sampler przestrzenny sieci węzłów."""
-        return self.spatial.build_spatial_sampler()
+    def build_spatial_sampler(
+        self,
+        graph: Optional[nx.DiGraph] = None,
+        prefer_trails: bool = True,
+    ) -> AbstractSpatialSampler:
+        """
+        Buduje sampler przestrzenny:
+        - dla graph=None -> klasyczny NodeNetworkSpatialSampler (12 węzłów),
+        - dla podanego grafu DEM (.pkl) -> TerrainSpatialSampler z hotspotami GPS z JSON-a.
+        """
+        return self.spatial.build_spatial_sampler(graph=graph, prefer_trails=prefer_trails)
 
     def build_incident_generator(
         self,
         seed: Optional[int] = None,
         spatial_sampler: Optional[AbstractSpatialSampler] = None,
+        graph: Optional[nx.DiGraph] = None,
+        prefer_trails: bool = True,
     ) -> StochasticIncidentGenerator:
         """
         Buduje kompletny StochasticIncidentGenerator z pliku JSON.
-        Pozwala wstrzyknąć alternatywny spatial_sampler (np. dla dużego grafu DEM .pkl).
+        Przekazanie `graph` (z pliku .pkl) automatycznie włącza TerrainSpatialSampler;
+        można też wstrzyknąć własny `spatial_sampler`.
         """
         resolved_seed = self.simulation.default_seed if seed is None else seed
         return StochasticIncidentGenerator(
             arrival_process=self.build_arrival_process(),
-            spatial_sampler=spatial_sampler or self.build_spatial_sampler(),
+            spatial_sampler=spatial_sampler or self.build_spatial_sampler(graph=graph, prefer_trails=prefer_trails),
             type_sampler=self.build_triage_sampler(),
             seed=resolved_seed,
         )

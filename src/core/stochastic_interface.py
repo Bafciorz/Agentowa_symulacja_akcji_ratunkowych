@@ -103,6 +103,6 @@ class AbstractSpatialSampler(ABC):
         pass
 
     @abstractmethod
-    def get_probabilities(self, incident_type: str = "TRAUMA") -> Dict[str, float]:
+    def get_probabilities(self, incident_type: str = "TRAUMA") -> Dict[Union[str, int], float]:
         """Zwraca znormalizowany rozkład prawdopodobieństw dla danej kategorii zdarzenia."""
         pass

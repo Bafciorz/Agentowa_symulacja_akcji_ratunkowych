@@ -24,6 +24,7 @@ from src.core.patrol import PatrolGroup, PatrolPolicy
 from src.core.incident import Incident, Priority
 from src.core.rescuer import Rescuer, RescuerState
 from src.core.dispatcher import Dispatcher
+from src.core.stochastic_generator import TerrainSpatialSampler
 
 __all__ = [
     "RescueBase",
@@ -45,4 +46,5 @@ __all__ = [
     "Rescuer",
     "RescuerState",
     "Dispatcher",
+    "TerrainSpatialSampler",
 ]
