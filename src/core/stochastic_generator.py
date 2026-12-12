@@ -313,8 +313,9 @@ class TerrainSpatialSampler(AbstractSpatialSampler):
         non_water_candidates: List[Tuple[Union[str, int], float, float]] = []
         fallback_candidates: List[Tuple[Union[str, int], float, float]] = []
 
-        for nid in walkable_nodes:
-            ndata = graph.nodes[nid]
+        for nid, ndata in graph.nodes(data=True):
+            if nid not in walkable_nodes:
+                continue
             x_m, y_m = _node_epsg2180_xy(ndata)
             entry = (nid, x_m, y_m)
             fallback_candidates.append(entry)

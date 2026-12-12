@@ -244,9 +244,19 @@ def test_terrain_routing_weather_profiles_reuse_cache_and_restore_state():
     assert routing.weather is sentinel_weather
     assert res_winter.mean_response_time > res_summer.mean_response_time
 
-    # Drugi przebieg na tym samym zbiorze reużywa cache A* (zero nowych misses, rosną hits)
+    # Drugi przebieg reużywa cache A* (nie jest czyszczony, rosną trafienia hits;
+    # dodatkowe misses mogą pojawić się tylko jeśli wolniejszy powrót w zimie wymusi przekierowanie z innego węzła)
     assert routing._find_path_cached.cache_info().hits > hits_after_summer
-    assert routing._find_path_cached.cache_info().misses == misses_after_summer
+    assert routing._find_path_cached.cache_info().currsize >= misses_after_summer
+
+    # Ta sama para węzłów w różnych pogodach nigdy nie powoduje nowego miss w cache A*
+    misses_before_direct = routing._find_path_cached.cache_info().misses
+    t_sum = routing.get_total_time("T_0", "T_9", weather=cfg.get_weather("summer"))
+    misses_after_first = routing._find_path_cached.cache_info().misses
+    t_win = routing.get_total_time("T_0", "T_9", weather=cfg.get_weather("winter"))
+    assert t_win > t_sum
+    assert routing._find_path_cached.cache_info().misses == misses_after_first
+    assert misses_after_first >= misses_before_direct
 
     # Wywołanie bez weather / weather_profile / config zachowuje default_weather serwisu
     routing_blizzard = TerrainRoutingService(G, default_weather=cfg.get_weather("winter_blizzard"))

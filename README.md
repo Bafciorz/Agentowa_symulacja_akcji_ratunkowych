@@ -137,7 +137,8 @@ Eksportowany i wczytywany przez `BenchmarkDataset.save_to_json(path)` / `Benchma
       "rescue_duration": 31.4,
       "created_at": 45.2,
       "incident_type": "MAJOR_TRAUMA",
-      "description": "..."
+      "description": "...",
+      "report_delay_min": 0.0
     }
   ]
 }

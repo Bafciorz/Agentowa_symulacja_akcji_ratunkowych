@@ -178,7 +178,8 @@ class BenchmarkDataset:
                     "rescue_duration": inc.rescue_duration,
                     "created_at": inc.created_at,
                     "incident_type": inc.incident_type,
-                    "description": inc.description
+                    "description": inc.description,
+                    "report_delay_min": inc.report_delay_min,
                 }
                 for inc in self.incidents
             ]
@@ -213,7 +214,8 @@ class BenchmarkDataset:
                 rescue_duration=item.get("rescue_duration", 30.0),
                 created_at=item.get("created_at", 0.0),
                 incident_type=item.get("incident_type", "TRAUMA"),
-                description=item.get("description", "")
+                description=item.get("description", ""),
+                report_delay_min=float(item.get("report_delay_min", 0.0)),
             )
             incidents.append(inc)
 
@@ -342,6 +344,7 @@ def _spawn_rescuers_for_rescue_base(
     standard_speed_factor: float,
     quad_speed_factor: float,
     volunteer_speed_factor: float = 1.05,
+    verbose: bool = False,
 ) -> tuple[int, float]:
     """
     Przypina obiekt RescueBase do aktualnego grafu (jeśli node_id brakuje lub pochodzi z innego grafu),
@@ -377,6 +380,7 @@ def _spawn_rescuers_for_rescue_base(
                 is_volunteer=False,
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
+                verbose=verbose,
             )
         )
         rescuer_counter += 1
@@ -392,6 +396,7 @@ def _spawn_rescuers_for_rescue_base(
                 is_volunteer=True,
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
+                verbose=verbose,
             )
         )
         rescuer_counter += 1
@@ -409,6 +414,7 @@ def _spawn_rescuers_for_rescue_base(
                     is_volunteer=False,
                     base=base_obj,
                     quad_speed_factor=quad_speed_factor,
+                    verbose=verbose,
                 )
             )
             rescuer_counter += 1
@@ -431,6 +437,7 @@ def run_simulation_evaluation(
     patrol_profile: Optional[str] = None,
     volunteer_speed_factor: Optional[float] = None,
     tail_buffer_min: Optional[float] = None,
+    verbose: bool = False,
 ) -> SimulationResults:
     """
     Uruchamia pełną symulację DES dla zadanej dyslokacji baz/ratowników i zbioru wypadków.
@@ -526,6 +533,7 @@ def run_simulation_evaluation(
                 standard_speed_factor=resolved_standard_speed,
                 quad_speed_factor=resolved_quad_speed,
                 volunteer_speed_factor=resolved_volunteer_speed,
+                verbose=verbose,
             )
             total_fixed_cost += base_cost
     else:
@@ -560,7 +568,8 @@ def run_simulation_evaluation(
                     base_node=base_node,
                     routing_service=routing,
                     speed_factor=resolved_standard_speed,
-                    is_volunteer=False
+                    is_volunteer=False,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -573,7 +582,8 @@ def run_simulation_evaluation(
                     base_node=base_node,
                     routing_service=routing,
                     speed_factor=resolved_volunteer_speed,
-                    is_volunteer=True
+                    is_volunteer=True,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -586,7 +596,8 @@ def run_simulation_evaluation(
                     base_node=base_node,
                     routing_service=routing,
                     speed_factor=resolved_quad_speed,
-                    is_volunteer=False
+                    is_volunteer=False,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -597,6 +608,7 @@ def run_simulation_evaluation(
         routing_service=routing,
         patrol_policy=resolved_patrol_policy,
         min_group_size=min_group_size,
+        verbose=verbose,
     )
 
     # 4. Proces wprowadzający zdarzenia na osi czasu DES
