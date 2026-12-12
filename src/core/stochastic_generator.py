@@ -373,8 +373,13 @@ class StochasticIncidentGenerator:
         # 1. Losowanie kategorii i parametrów urazu
         type_spec = self.type_sampler.sample_incident_type(rng=self.rng)
 
-        # 2. Losowanie czasu akcji ze strategii przypisanej do urazu
+        # 2. Losowanie czasu akcji (i opcjonalnego opóźnienia zgłoszenia, np. dla SEARCH)
         duration = round(float(type_spec.duration_sampler(self.rng)), 2)
+        report_delay = (
+            round(float(type_spec.report_delay_sampler(self.rng)), 2)
+            if type_spec.report_delay_sampler is not None
+            else 0.0
+        )
 
         # 3. Losowanie lokalizacji
         loc_node = self.spatial_sampler.sample_location(
@@ -395,7 +400,8 @@ class StochasticIncidentGenerator:
             rescue_duration=duration,
             created_at=sim_time_minutes,
             incident_type=type_spec.name,
-            description=type_spec.description
+            description=type_spec.description,
+            report_delay_min=report_delay,
         )
 
 

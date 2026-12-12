@@ -31,6 +31,7 @@ class IncidentTypeSpec:
     required_rescuers: int                                    # Wymagana liczba ratowników (np. 2 dla noszy)
     duration_sampler: Callable[[np.random.Generator], float]  # Funkcja losująca czas akcji na miejscu
     description: str                                          # Opis medyczny / operacyjny
+    report_delay_sampler: Optional[Callable[[np.random.Generator], float]] = None  # Opóźnienie zgłoszenia (np. SEARCH)
 
 
 # ==============================================================================
