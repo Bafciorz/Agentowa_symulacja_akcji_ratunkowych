@@ -1,0 +1,211 @@
+{
+  "metadata": {
+    "version": "1.0",
+    "region": "Rejon Operacyjny Grupy Podhalańskiej GOPR - Pasmo Gorców",
+    "data_source": "synthetic_baseline",
+    "description": "Centralny plik konfiguracyjny symulacji DES/ABM GOPR (Plug-and-Play pod dane empiryczne z Grupy Podhalańskiej GOPR)."
+  },
+  "paths": {
+    "candidate_bases": "config/candidate_bases.json",
+    "terrain_graph_pkl": "data/trails/gorce_terrain_grid.pkl",
+    "terrain_graph_graphml": "data/trails/gorce_terrain_grid.graphml",
+    "use_terrain_graph": false
+  },
+  "arrival_process": {
+    "type": "poisson_nhpp",
+    "start_hour": 8.0,
+    "peak_start": 10.0,
+    "peak_end": 16.0,
+    "peak_mean_min": 60.0,
+    "off_peak_mean_min": 240.0,
+    "constant_interval_min": 30.0
+  },
+  "incident_types": [
+    {
+      "name": "MINOR_INJURY",
+      "category_code": "LOW",
+      "priority": "LOW",
+      "weight": 0.40,
+      "required_rescuers": 1,
+      "duration_triangular_min": [10.0, 15.0, 25.0],
+      "report_delay_triangular_min": null,
+      "description": "Drobna kontuzja (skręcenie stawu skokowego, stłuczenie, odwodnienie)"
+    },
+    {
+      "name": "MAJOR_TRAUMA",
+      "category_code": "HIGH",
+      "priority": "HIGH",
+      "weight": 0.30,
+      "required_rescuers": 2,
+      "duration_triangular_min": [20.0, 30.0, 45.0],
+      "report_delay_triangular_min": null,
+      "description": "Poważny uraz (złamanie otwarte kości, uraz kręgosłupa - wymóg noszy)"
+    },
+    {
+      "name": "CRITICAL_CARDIAC",
+      "category_code": "CRITICAL",
+      "priority": "CRITICAL",
+      "weight": 0.10,
+      "required_rescuers": 1,
+      "duration_triangular_min": [25.0, 40.0, 60.0],
+      "report_delay_triangular_min": null,
+      "description": "Stan krytyczny (nagłe zatrzymanie krążenia NZK / głęboka hipotermia / AED)"
+    },
+    {
+      "name": "SEARCH",
+      "category_code": "SEARCH",
+      "priority": "MEDIUM",
+      "weight": 0.20,
+      "required_rescuers": 1,
+      "duration_triangular_min": [30.0, 60.0, 120.0],
+      "report_delay_triangular_min": [30.0, 60.0, 120.0],
+      "description": "Poszukiwanie zaginionego turysty poza szlakiem (procedura WiSAR)"
+    }
+  ],
+  "spatial": {
+    "trail_node_weights": {
+      "Schronisko_Turbacz": 35.0,
+      "Hala_Dluga": 15.0,
+      "Turbacz_Szczyt": 10.0,
+      "Polana_Gabrowska": 10.0,
+      "Kiczora": 8.0,
+      "Stare_Wierchy": 10.0,
+      "Obidowiec": 4.0,
+      "Jaworzyna_Kamienicka": 3.0,
+      "Przelecz_Knurowska": 2.0,
+      "Kowaniec_NowyTarg": 2.0,
+      "Kudlon": 1.0,
+      "Dolina_Kamienicy_Wiatrolomy": 0.0
+    },
+    "search_node_weights": {
+      "Dolina_Kamienicy_Wiatrolomy": 45.0,
+      "Kudlon": 25.0,
+      "Jaworzyna_Kamienicka": 15.0,
+      "Obidowiec": 8.0,
+      "Kiczora": 5.0,
+      "Polana_Gabrowska": 2.0,
+      "Hala_Dluga": 0.0,
+      "Schronisko_Turbacz": 0.0,
+      "Turbacz_Szczyt": 0.0,
+      "Stare_Wierchy": 0.0,
+      "Przelecz_Knurowska": 0.0,
+      "Kowaniec_NowyTarg": 0.0
+    },
+    "terrain_hotspots": {
+      "background_trail_probability": 0.15,
+      "trail_incidents": [
+        {"name": "Schronisko_Turbacz", "lat": 49.5428, "lon": 20.1116, "weight": 35.0, "radius_m": 600.0},
+        {"name": "Hala_Dluga", "lat": 49.5445, "lon": 20.1170, "weight": 15.0, "radius_m": 700.0},
+        {"name": "Turbacz_Szczyt", "lat": 49.5430, "lon": 20.1118, "weight": 10.0, "radius_m": 400.0},
+        {"name": "Polana_Gabrowska", "lat": 49.5460, "lon": 20.1320, "weight": 10.0, "radius_m": 600.0},
+        {"name": "Stare_Wierchy", "lat": 49.5600, "lon": 20.0240, "weight": 10.0, "radius_m": 700.0},
+        {"name": "Kiczora", "lat": 49.5432, "lon": 20.1440, "weight": 8.0, "radius_m": 700.0},
+        {"name": "Obidowiec", "lat": 49.5530, "lon": 20.0650, "weight": 4.0, "radius_m": 800.0},
+        {"name": "Jaworzyna_Kamienicka", "lat": 49.5540, "lon": 20.1480, "weight": 3.0, "radius_m": 800.0},
+        {"name": "Przelecz_Knurowska", "lat": 49.5165, "lon": 20.1870, "weight": 2.0, "radius_m": 700.0},
+        {"name": "Kowaniec_NowyTarg", "lat": 49.5080, "lon": 20.0610, "weight": 2.0, "radius_m": 700.0},
+        {"name": "Kudlon", "lat": 49.5740, "lon": 20.1570, "weight": 1.0, "radius_m": 900.0}
+      ],
+      "search_lkp": [
+        {"name": "Dolina_Kamienicy_Wiatrolomy", "lat": 49.5650, "lon": 20.1600, "weight": 45.0, "radius_m": 1200.0},
+        {"name": "Kudlon", "lat": 49.5740, "lon": 20.1570, "weight": 25.0, "radius_m": 1000.0},
+        {"name": "Jaworzyna_Kamienicka", "lat": 49.5540, "lon": 20.1480, "weight": 15.0, "radius_m": 900.0},
+        {"name": "Obidowiec", "lat": 49.5530, "lon": 20.0650, "weight": 8.0, "radius_m": 900.0},
+        {"name": "Kiczora", "lat": 49.5432, "lon": 20.1440, "weight": 5.0, "radius_m": 900.0},
+        {"name": "Polana_Gabrowska", "lat": 49.5460, "lon": 20.1320, "weight": 2.0, "radius_m": 700.0}
+      ]
+    }
+  },
+  "default_weather_profile": "default",
+  "weather_profiles": {
+    "default": {
+      "rain_mm_h": 0.0,
+      "snow_cm": 5.0,
+      "wind_kmh": 20.0,
+      "visibility_m": 1000.0
+    },
+    "summer": {
+      "rain_mm_h": 0.0,
+      "snow_cm": 0.0,
+      "wind_kmh": 10.0,
+      "visibility_m": 1000.0
+    },
+    "summer_rain": {
+      "rain_mm_h": 12.0,
+      "snow_cm": 0.0,
+      "wind_kmh": 35.0,
+      "visibility_m": 250.0
+    },
+    "winter": {
+      "rain_mm_h": 0.0,
+      "snow_cm": 25.0,
+      "wind_kmh": 45.0,
+      "visibility_m": 150.0
+    },
+    "winter_blizzard": {
+      "rain_mm_h": 0.0,
+      "snow_cm": 40.0,
+      "wind_kmh": 75.0,
+      "visibility_m": 30.0
+    }
+  },
+  "default_patrol_profile": "gopr_standard",
+  "patrol_profiles": {
+    "solo_legacy": {
+      "min_patrol_size": 1,
+      "search_team_size": null,
+      "stretcher_team_size": null,
+      "allow_solo_departure": true,
+      "prefer_same_base": false,
+      "sync_group_departure": false,
+      "sync_group_speed": false,
+      "disable_quads": false
+    },
+    "gopr_pairs": {
+      "min_patrol_size": 2,
+      "search_team_size": 2,
+      "stretcher_team_size": 2,
+      "allow_solo_departure": false,
+      "prefer_same_base": true,
+      "sync_group_departure": true,
+      "sync_group_speed": true,
+      "disable_quads": true
+    },
+    "gopr_standard": {
+      "min_patrol_size": 2,
+      "search_team_size": 3,
+      "stretcher_team_size": 4,
+      "allow_solo_departure": false,
+      "prefer_same_base": true,
+      "sync_group_departure": true,
+      "sync_group_speed": true,
+      "disable_quads": true
+    }
+  },
+  "staffing": {
+    "max_active_bases": 4,
+    "budget": {
+      "professionals": 6,
+      "volunteers": 6,
+      "quads": 0
+    },
+    "speeds": {
+      "professional_speed_factor": 1.15,
+      "volunteer_speed_factor": 1.05,
+      "quad_speed_factor": 2.6
+    },
+    "status_quo_allocation": {
+      "Schronisko_Turbacz": {"professionals": 3, "volunteers": 0, "quads": 0},
+      "Stare_Wierchy": {"professionals": 1, "volunteers": 2, "quads": 0},
+      "Kowaniec_NowyTarg": {"professionals": 1, "volunteers": 2, "quads": 0},
+      "CSR_Rabka": {"professionals": 1, "volunteers": 2, "quads": 0}
+    }
+  },
+  "simulation": {
+    "default_seed": 42,
+    "default_num_incidents": 100,
+    "tail_buffer_min": 240.0,
+    "fitness_w_critical": 1.5,
+    "unresolved_penalty": 100.0
+  }
+}

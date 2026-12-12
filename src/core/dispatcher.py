@@ -17,10 +17,12 @@ class Dispatcher:
         routing_service: AbstractRoutingService,
         patrol_policy: Optional[PatrolPolicy] = None,
         min_group_size: Optional[int] = None,
+        verbose: bool = True,
     ):
         self.env = env
         self.rescuers = rescuers
         self.routing_service = routing_service
+        self.verbose: bool = bool(verbose)
 
         if patrol_policy is not None:
             self.patrol_policy = patrol_policy
@@ -39,6 +41,12 @@ class Dispatcher:
             r.dispatcher = self
             if self.patrol_policy.disable_quads:
                 r.disable_quads = True
+            if not self.verbose:
+                r.verbose = False
+
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            print(message)
 
     def _next_group_id(self) -> str:
         self._group_counter += 1
@@ -126,7 +134,7 @@ class Dispatcher:
         )
 
         if len(members) > 1:
-            print(
+            self._log(
                 f"[{self.env.now:.1f} min] [DYSPOZYTOR] Formuje patrol {group.group_id} "
                 f"({len(members)} os.: {', '.join(group.member_ids)}, tempo={group.group_speed_factor:.2f}x) "
                 f"-> {incident.incident_id}."
@@ -244,7 +252,7 @@ class Dispatcher:
         if needed <= 0:
             return
 
-        print(
+        self._log(
             f"[{self.env.now:.1f} min] [DYSPOZYTOR] Zgłoszenie: {incident.incident_id} w węźle {incident.target_node} "
             f"({incident.priority.name}, wymaganych: {incident.required_rescuers})."
         )
@@ -272,7 +280,7 @@ class Dispatcher:
         # 4. Jeśli nadal brakuje ratowników -> zgłoszenie trafia do kolejki oczekujących
         if needed > 0:
             if incident not in self.pending_incidents:
-                print(
+                self._log(
                     f"[{self.env.now:.1f} min] [DYSPOZYTOR] Zgłoszenie {incident.incident_id} "
                     f"wymaga jeszcze {needed}/{incident.required_rescuers} ratowników. Trafia do kolejki."
                 )
@@ -348,7 +356,7 @@ class Dispatcher:
                 to_redirect = list(victim_unit)
 
             old_incident = to_redirect[0].current_incident
-            print(
+            self._log(
                 f"[{self.env.now:.1f} min] [TRIAGE PREEMPTION] Wywłaszczenie patrolu "
                 f"({', '.join(r.agent_id for r in to_redirect)})! "
                 f"Porzuca {old_incident.incident_id} ({old_incident.priority.name}) "
@@ -395,7 +403,7 @@ class Dispatcher:
             ),
         )
         old_incident = victim_rescuer.current_incident
-        print(
+        self._log(
             f"[{self.env.now:.1f} min] [TRIAGE PREEMPTION] Wywłaszczenie {victim_rescuer.agent_id}! "
             f"Porzuca {old_incident.incident_id} ({old_incident.priority.name}) "
             f"-> Przekierowany do {critical_incident.incident_id} ({critical_incident.priority.name})!"
@@ -439,7 +447,7 @@ class Dispatcher:
 
                 needed = incident.required_rescuers - len(incident.assigned_rescuers)
                 if needed > 0:
-                    print(
+                    self._log(
                         f"[{self.env.now:.1f} min] [DYSPOZYTOR] Ratownik {rescuer.agent_id} pobiera z kolejki "
                         f"zgłoszenie {incident.incident_id} ({incident.priority.name}) "
                         f"[{len(incident.assigned_rescuers) + 1}/{incident.required_rescuers} ratowników]!"

@@ -180,3 +180,35 @@ def test_zero_staffing_penalizes_censored_response_times():
     assert len(res_empty.response_times) == 0
     assert res_empty.mean_response_time >= 240.0
     assert res_empty.p95_response_time >= 240.0
+
+
+def test_benchmark_dataset_json_preserves_report_delay_min():
+    """Zapis i odczyt BenchmarkDataset do JSON zachowuje pole report_delay_min dla akcji SEARCH."""
+    from src.core import SimulationConfig
+
+    cfg = SimulationConfig.load_default()
+    dataset = BenchmarkDataset.generate(num_incidents=25, seed=42, config=cfg)
+    search_originals = [inc for inc in dataset if inc.incident_type == "SEARCH"]
+    assert search_originals and any(inc.report_delay_min > 0.0 for inc in search_originals)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        json_path = Path(tmp_dir) / "bench_with_delays.json"
+        dataset.save_to_json(json_path)
+        loaded = BenchmarkDataset.load_from_json(json_path)
+
+    for orig, rec in zip(dataset, loaded):
+        assert rec.report_delay_min == pytest.approx(orig.report_delay_min)
+
+
+def test_simulation_runner_verbose_mode_controls_stdout(capsys):
+    """Domyślne verbose=False wycisza stdout w run_simulation_evaluation, a verbose=True wypisuje logi."""
+    incidents = BenchmarkDataset.generate(num_incidents=3, seed=7, peak_mean=15.0)
+    alloc = {"Schronisko_Turbacz": BaseStaffing(professionals=2)}
+
+    run_simulation_evaluation(allocation=alloc, benchmark_incidents=incidents, verbose=False)
+    captured_silent = capsys.readouterr()
+    assert captured_silent.out == ""
+
+    run_simulation_evaluation(allocation=alloc, benchmark_incidents=incidents, verbose=True)
+    captured_verbose = capsys.readouterr()
+    assert "[DYSPOZYTOR]" in captured_verbose.out

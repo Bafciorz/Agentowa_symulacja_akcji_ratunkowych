@@ -53,6 +53,100 @@ pytest tests/ -v
 
 ---
 
+## Kontrakty plików JSON (Konfiguracja Plug-and-Play)
+
+Wszystkie parametry symulacji są odseparowane od logiki silnika w plikach JSON w katalogu `config/`. Dzięki temu podmiana danych syntetycznych na dane empiryczne GOPR lub zmiana scenariusza eksperymentu sprowadza się do edycji/podmiany JSON-a bez modyfikacji kodu Pythona.
+
+### 1. Główna konfiguracja symulacji: `config/simulation_config.json`
+Wczytywana przez `SimulationConfig.load_default()` lub `SimulationConfig.from_json("sciezka.json")` z modułu `src/core/config.py`.
+
+| Sekcja JSON | Klucze i typy | Reguły walidacji / uwagi |
+|---|---|---|
+| `metadata` | `version: str`, `region: str`, `data_source: str`, `description: str` | Informacyjne metadane scenariusza / źródła danych. |
+| `paths` | `candidate_bases: str`, `terrain_graph_pkl: str`, `terrain_graph_graphml: str`, `use_terrain_graph: bool` | Ścieżki względne są rozwiązywane względem katalogu głównego projektu. |
+| `arrival_process` | `type: "poisson_nhpp" \| "constant"`, `start_hour: float`, `peak_start: float`, `peak_end: float`, `peak_mean_min: float`, `off_peak_mean_min: float`, `constant_interval_min: float` | `start_hour ∈ [0, 24)`, `peak_start/peak_end ∈ [0, 24]`, średnie i interwał `> 0`. |
+| `incident_types[]` | Lista obiektów: `name: str`, `category_code: str`, `priority: "LOW"\|"MEDIUM"\|"HIGH"\|"CRITICAL"`, `weight: float`, `required_rescuers: int`, `duration_triangular_min: [min, mode, max]`, `report_delay_triangular_min: [min, mode, max] \| null`, `description: str` | Lista niepusta, suma `weight > 0`, `required_rescuers >= 1`, rozkład trójkątny musi spełniać `0 <= min <= mode <= max`. Pole `report_delay_triangular_min` (np. dla `SEARCH`) zasila `Incident.report_delay_min`. |
+| `spatial` | `trail_node_weights: dict[str, float]`, `search_node_weights: dict[str, float]`, `terrain_hotspots: { background_trail_probability: float, trail_incidents: Hotspot[], search_lkp: Hotspot[] }` | `background_trail_probability ∈ [0, 1]`. Każdy `Hotspot`: `{ name: str, lat: float, lon: float, weight: float >= 0, radius_m: float >= 0 }`. |
+| `weather_profiles` + `default_weather_profile` | Słownik nazw profili (`default`, `summer`, `summer_rain`, `winter`, `winter_blizzard`) → `{ rain_mm_h, snow_cm, wind_kmh, visibility_m }` (`float`) | `default_weather_profile` musi istnieć jako klucz w `weather_profiles`. `get_weather()` zwraca kopię `WeatherConditions`. |
+| `patrol_profiles` + `default_patrol_profile` | Słownik nazw profili (`solo_legacy`, `gopr_pairs`, `gopr_standard`) → `{ min_patrol_size: int, search_team_size: int \| null, stretcher_team_size: int \| null, allow_solo_departure: bool, prefer_same_base: bool, sync_group_departure: bool, sync_group_speed: bool, disable_quads: bool }` | `default_patrol_profile` musi istnieć w `patrol_profiles`; `min_patrol_size >= 1`, a rozmiary `search_team_size` i `stretcher_team_size` (jeśli nie `null`) nie mogą być mniejsze niż `min_patrol_size`. |
+| `staffing` | `max_active_bases: int`, `budget: { professionals, volunteers, quads }`, `speeds: { professional_speed_factor, volunteer_speed_factor, quad_speed_factor }`, `status_quo_allocation: dict[base_id, { professionals, volunteers, quads }]` | `max_active_bases >= 1`, liczby w `budget >= 0`, prędkości `> 0`. Metoda `validate_staffing_against_budget(bases)` sprawdza budżet globalny oraz ograniczenia każdej bazy. |
+| `simulation` | `default_seed: int`, `default_num_incidents: int`, `tail_buffer_min: float`, `fitness_w_critical: float`, `unresolved_penalty: float` | `default_num_incidents >= 1`, pozostałe wartości `>= 0`. |
+
+Przykład użycia `SimulationConfig` w Pythonie:
+```python
+from src.core import SimulationConfig
+from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation
+
+cfg = SimulationConfig.load_default()  # lub SimulationConfig.from_json("config/moje_dane_gopr.json")
+dataset = BenchmarkDataset.generate(num_incidents=30, seed=42, config=cfg)
+bases = cfg.build_status_quo_bases()
+
+res = run_simulation_evaluation(
+    allocation=bases,
+    benchmark_incidents=dataset,
+    config=cfg,
+    weather_profile="winter",
+    patrol_profile="gopr_standard",
+)
+print(res.summary_dict())
+```
+
+### 2. Katalog lokalizacji kandydujących baz: `config/candidate_bases.json`
+Wczytywany przez `RescueBaseCatalog.load_default()` / `RescueBaseCatalog.from_json(path)` z modułu `src/core/base.py`.
+
+```json
+{
+  "metadata": { "region": "...", "crs_wgs84": "EPSG:4326", "crs_metric": "EPSG:2180" },
+  "candidate_bases": [
+    {
+      "base_id": "Schronisko_Turbacz",
+      "name": "Schronisko PTTK Turbacz",
+      "lat": 49.5428,
+      "lon": 20.1116,
+      "elevation_m": 1283.0,
+      "is_current_gopr_base": true,
+      "allow_volunteers": false,
+      "allow_quads": true,
+      "has_ambulance_access": false,
+      "max_staff": 6,
+      "max_quads": 2,
+      "fixed_cost": 15.0,
+      "stretchers": 3,
+      "aed_units": 2,
+      "description": "..."
+    }
+  ]
+}
+```
+* **Wymagane pola bazy:** `base_id`, `lat`, `lon` (pozostałe mają wartości domyślne w `RescueBase.from_dict()`).
+* **Ograniczenia pod optymalizator:** `allow_volunteers` (wyłącza ochotników na szczytach), `allow_quads`, `max_staff`, `max_quads`, `fixed_cost`, `has_ambulance_access`. Współrzędne `x_metric`/`y_metric` (EPSG:2180) i `node_id` są wyliczane automatycznie przy wczytaniu i przypięciu do grafu (`snap_all_to_graph`).
+
+### 3. Zapisywany zbiór benchmarkowy wypadków (`BenchmarkDataset`)
+Eksportowany i wczytywany przez `BenchmarkDataset.save_to_json(path)` / `BenchmarkDataset.load_from_json(path)` (`src/metrics/simulation_runner.py`):
+
+```json
+{
+  "seed": 42,
+  "metadata": { "num_incidents": 100, "seed": 42, "start_hour": 8.0, "total_span_minutes": 9540.5 },
+  "incidents": [
+    {
+      "incident_id": "BENCH_001",
+      "target_node": "Schronisko_Turbacz",
+      "priority": 3,
+      "required_rescuers": 2,
+      "rescue_duration": 31.4,
+      "created_at": 45.2,
+      "incident_type": "MAJOR_TRAUMA",
+      "description": "...",
+      "report_delay_min": 0.0
+    }
+  ]
+}
+```
+*(Priorytety liczbowe: `1=LOW`, `2=MEDIUM`, `3=HIGH`, `4=CRITICAL`.)*
+
+---
+
 ## Moduł Topografii, Siatki Terenu 3D i Szlaków Turystycznych
 
 Wszystkie narzędzia związane z pozyskiwaniem danych, budową siatki terenu, integracją szlaków oraz wizualizacją 3D znajdują się wyłącznie w podkatalogach katalogu `data/`:
@@ -158,8 +252,9 @@ python data/visualizers/visualize_terrain_3d.py
 
 ```text
 Agentowa_symulacja_akcji_ratunkowych/
-├── config/                      # Pliki konfiguracyjne symulacji (YAML / JSON)
-│   └── candidate_bases.json     # Katalog 14 lokalizacji kandydujących baz GOPR w Gorcach
+├── config/                      # Pliki konfiguracyjne symulacji (JSON)
+│   ├── candidate_bases.json     # Katalog 14 lokalizacji kandydujących baz GOPR w Gorcach
+│   └── simulation_config.json   # Centralna konfiguracja symulacji (NHPP, Triage, pogoda, patrole, budżet)
 ├── data/                        # Wszystkie dane GIS oraz narzędzia przetwarzania terenu
 │   ├── dem/                     # Rzędne wysokościowe i raster
 │   │   ├── gorce_dem.tif        # Sklejony i przycięty satelitarny raster GeoTIFF (Copernicus DEM 30m)
@@ -182,7 +277,7 @@ Agentowa_symulacja_akcji_ratunkowych/
 │       └── visualize_terrain_3d.py    # Skrypt uruchomieniowy CLI wizualizacji 3D
 ├── notebooks/                   # Notatniki Jupyter (.ipynb)
 ├── src/                         # Moduły symulacji
-│   ├── core/                    # Silnik DES + ABM w SimPy (bazy RescueBase, ratownicy, dyspozytor, incydenty, generator stochastyczny)
+│   ├── core/                    # Silnik DES + ABM w SimPy (config, patrole, bazy RescueBase, ratownicy, dyspozytor, incydenty, generator stochastyczny)
 │   ├── routing/                 # Warstwa trasowania ratowników i zaginionego (szlaki Gorców, DEM, LPB)
 │   ├── sar/                     # Poszukiwania Search & Rescue (LostPerson, SearchManager)
 │   └── metrics/                 # Ewaluator symulacji, BenchmarkDataset i metryki (simulation_runner.py)

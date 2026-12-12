@@ -39,6 +39,7 @@ class TerrainRoutingService(AbstractRoutingService):
         self,
         graph_or_path: Union[nx.DiGraph, str, Path],
         max_quad_slope_deg: Optional[float] = None,
+        default_weather: Optional[WeatherConditions] = None,
     ):
         if isinstance(graph_or_path, (str, Path)):
             from data.mappers.terrain_mapper import TerrainGraphMapper
@@ -57,6 +58,7 @@ class TerrainRoutingService(AbstractRoutingService):
         self.max_quad_slope_deg: float = (
             float(max_quad_slope_deg) if max_quad_slope_deg is not None else self.MAX_OFF_PATH_QUAD_SLOPE_DEGREES
         )
+        self.weather: WeatherConditions = default_weather if default_weather is not None else WeatherConditions()
         self._find_path_cached = lru_cache(maxsize=self.PATH_CACHE_MAXSIZE)(self._compute_astar_path)
 
     def _validate_and_get_edge(self, u: Union[int, str], v: Union[int, str]) -> Dict[str, Any]:
@@ -236,7 +238,8 @@ class TerrainRoutingService(AbstractRoutingService):
         else:
             _, _, dist_3d, _ = self._extract_geometry(u, v, edge_data)
 
-        k_env = weather.env_modifier if weather is not None else 1.0
+        active_weather = weather if weather is not None else self.weather
+        k_env = active_weather.env_modifier if active_weather is not None else 1.0
         eff_speed_factor = max(speed_factor, 1e-6)
 
         total_modifier = k_env * eff_speed_factor
@@ -277,7 +280,8 @@ class TerrainRoutingService(AbstractRoutingService):
 
         k_terrain = 1.0 if actual_on_path else (off_path_factor / actual_roughness)
         k_steep = edge_steep if abs(slope_s) > 0.27 else 1.0
-        k_env = weather.env_modifier if weather is not None else 1.0
+        active_weather = weather if weather is not None else self.weather
+        k_env = active_weather.env_modifier if active_weather is not None else 1.0
 
         eff_speed_factor = max(speed_factor, 1e-6)
         v_eff = max(v_base * k_terrain * k_steep * k_env * eff_speed_factor, 0.05)

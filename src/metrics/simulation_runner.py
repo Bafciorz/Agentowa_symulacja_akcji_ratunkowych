@@ -12,15 +12,21 @@ from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Sequence, Union, Iterator
+import networkx as nx
 import numpy as np
 import simpy
 
 from src.core.base import RescueBase
+from src.core.config import SimulationConfig
 from src.core.incident import Incident, Priority
 from src.core.patrol import PatrolPolicy
 from src.core.rescuer import Rescuer
 from src.core.dispatcher import Dispatcher
-from src.core.stochastic_generator import StochasticIncidentGenerator
+from src.core.stochastic_generator import (
+    PoissonArrivalProcess,
+    StochasticIncidentGenerator,
+    TerrainSpatialSampler,
+)
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.gorce_trails_network import GorceTrailRoutingService, GORCE_TRAIL_NODES
 from src.routing.weather_conditions import WeatherConditions
@@ -83,28 +89,63 @@ class BenchmarkDataset:
     @classmethod
     def generate(
         cls,
-        num_incidents: int = 100,
-        seed: int = 42,
-        start_hour: float = 8.0,
-        peak_mean: float = 60.0,
-        off_peak_mean: float = 240.0,
-        generator: Optional[StochasticIncidentGenerator] = None
+        num_incidents: Optional[int] = None,
+        seed: Optional[int] = None,
+        start_hour: Optional[float] = None,
+        peak_mean: Optional[float] = None,
+        off_peak_mean: Optional[float] = None,
+        generator: Optional[StochasticIncidentGenerator] = None,
+        config: Optional[SimulationConfig] = None,
+        graph: Optional[nx.DiGraph] = None,
     ) -> "BenchmarkDataset":
         """
         Metoda fabryczna: wytwarza powtarzalny zbiór N wypadków
-        zgodnie z niejednorodnym procesem Poissona.
+        zgodnie z niejednorodnym procesem Poissona (opcjonalnie z SimulationConfig i grafem DEM .pkl).
         """
-        gen = generator or StochasticIncidentGenerator(
-            seed=seed,
-            start_hour=start_hour,
-            peak_mean=peak_mean,
-            off_peak_mean=off_peak_mean
+        resolved_num = (
+            num_incidents
+            if num_incidents is not None
+            else (config.simulation.default_num_incidents if config is not None else 100)
         )
+        resolved_seed = (
+            seed
+            if seed is not None
+            else (config.simulation.default_seed if config is not None else 42)
+        )
+        resolved_start_hour = (
+            start_hour
+            if start_hour is not None
+            else (config.arrival_process.start_hour if config is not None else 8.0)
+        )
+
+        if generator is not None:
+            gen = generator
+        elif config is not None:
+            gen = config.build_incident_generator(seed=resolved_seed, graph=graph)
+            if peak_mean is not None or off_peak_mean is not None or start_hour is not None:
+                gen.arrival_process = PoissonArrivalProcess(
+                    peak_mean=peak_mean if peak_mean is not None else config.arrival_process.peak_mean_min,
+                    off_peak_mean=(
+                        off_peak_mean if off_peak_mean is not None else config.arrival_process.off_peak_mean_min
+                    ),
+                    start_hour=resolved_start_hour,
+                    peak_start=config.arrival_process.peak_start,
+                    peak_end=config.arrival_process.peak_end,
+                )
+        else:
+            spatial_sampler = TerrainSpatialSampler(graph=graph) if graph is not None else None
+            gen = StochasticIncidentGenerator(
+                seed=resolved_seed,
+                start_hour=resolved_start_hour,
+                peak_mean=60.0 if peak_mean is None else peak_mean,
+                off_peak_mean=240.0 if off_peak_mean is None else off_peak_mean,
+                spatial_sampler=spatial_sampler,
+            )
 
         incidents_list: List[Incident] = []
         current_time = 0.0
 
-        for i in range(num_incidents):
+        for i in range(resolved_num):
             delay = gen.get_next_delay(current_time)
             current_time += delay
             inc_id = f"BENCH_{i+1:03d}"
@@ -112,13 +153,13 @@ class BenchmarkDataset:
             incidents_list.append(incident)
 
         meta = {
-            "num_incidents": num_incidents,
-            "seed": seed,
-            "start_hour": start_hour,
+            "num_incidents": resolved_num,
+            "seed": resolved_seed,
+            "start_hour": resolved_start_hour,
             "total_span_minutes": round(current_time, 2)
         }
 
-        return cls(incidents=incidents_list, seed=seed, metadata=meta)
+        return cls(incidents=incidents_list, seed=resolved_seed, metadata=meta)
 
     def save_to_json(self, filepath: Union[str, Path]) -> None:
         """Zapisuje zbiór benchmarkowy wraz z metadanymi do pliku JSON."""
@@ -137,7 +178,8 @@ class BenchmarkDataset:
                     "rescue_duration": inc.rescue_duration,
                     "created_at": inc.created_at,
                     "incident_type": inc.incident_type,
-                    "description": inc.description
+                    "description": inc.description,
+                    "report_delay_min": inc.report_delay_min,
                 }
                 for inc in self.incidents
             ]
@@ -172,7 +214,8 @@ class BenchmarkDataset:
                 rescue_duration=item.get("rescue_duration", 30.0),
                 created_at=item.get("created_at", 0.0),
                 incident_type=item.get("incident_type", "TRAUMA"),
-                description=item.get("description", "")
+                description=item.get("description", ""),
+                report_delay_min=float(item.get("report_delay_min", 0.0)),
             )
             incidents.append(inc)
 
@@ -244,13 +287,18 @@ class SimulationResults:
     p95_critical_response_time: float = 0.0
     total_fixed_cost: float = 0.0
 
-    def compute_fitness(self, w_critical: float = 1.5, budget_penalty: float = 0.0) -> float:
+    def compute_fitness(
+        self,
+        w_critical: float = 1.5,
+        budget_penalty: float = 0.0,
+        unresolved_penalty_per_incident: float = 100.0,
+    ) -> float:
         """
         Oblicza wartość funkcji celu J minimalizowanej przez optymalizator Tomasza:
         J = Mean(T_response) + w_critical * P95(Triage_Critical) + Kary_budzetowe
         """
         crit_part = self.p95_critical_response_time if self.p95_critical_response_time > 0 else self.mean_response_time
-        unresolved_penalty = self.unresolved_count * 100.0
+        unresolved_penalty = self.unresolved_count * unresolved_penalty_per_incident
         j_score = self.mean_response_time + (w_critical * crit_part) + budget_penalty + unresolved_penalty
         return round(j_score, 2)
 
@@ -295,6 +343,8 @@ def _spawn_rescuers_for_rescue_base(
     rescuer_counter: int,
     standard_speed_factor: float,
     quad_speed_factor: float,
+    volunteer_speed_factor: float = 1.05,
+    verbose: bool = False,
 ) -> tuple[int, float]:
     """
     Przypina obiekt RescueBase do aktualnego grafu (jeśli node_id brakuje lub pochodzi z innego grafu),
@@ -330,6 +380,7 @@ def _spawn_rescuers_for_rescue_base(
                 is_volunteer=False,
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
+                verbose=verbose,
             )
         )
         rescuer_counter += 1
@@ -341,10 +392,11 @@ def _spawn_rescuers_for_rescue_base(
                 agent_id=f"GOPR_Ochotnik_{label}_{rescuer_counter}",
                 base_node=target_base_node,
                 routing_service=routing,
-                speed_factor=1.05,
+                speed_factor=volunteer_speed_factor,
                 is_volunteer=True,
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
+                verbose=verbose,
             )
         )
         rescuer_counter += 1
@@ -362,6 +414,7 @@ def _spawn_rescuers_for_rescue_base(
                     is_volunteer=False,
                     base=base_obj,
                     quad_speed_factor=quad_speed_factor,
+                    verbose=verbose,
                 )
             )
             rescuer_counter += 1
@@ -375,20 +428,66 @@ def run_simulation_evaluation(
     benchmark_incidents: Union[BenchmarkDataset, List[Incident]],
     weather: Optional[WeatherConditions] = None,
     routing_service: Optional[AbstractRoutingService] = None,
-    quad_speed_factor: float = 2.6,
-    standard_speed_factor: float = 1.15,
+    quad_speed_factor: Optional[float] = None,
+    standard_speed_factor: Optional[float] = None,
     patrol_policy: Optional[PatrolPolicy] = None,
     min_group_size: Optional[int] = None,
+    config: Optional[SimulationConfig] = None,
+    weather_profile: Optional[str] = None,
+    patrol_profile: Optional[str] = None,
+    volunteer_speed_factor: Optional[float] = None,
+    tail_buffer_min: Optional[float] = None,
+    verbose: bool = False,
 ) -> SimulationResults:
     """
     Uruchamia pełną symulację DES dla zadanej dyslokacji baz/ratowników i zbioru wypadków.
-    
+
     :param allocation: Lista wybranych obiektów RescueBase (z katalogu kandydatów) LUB słownik bazy -> BaseStaffing/int/dict.
     :param benchmark_incidents: Obiekt BenchmarkDataset lub lista obiektów Incident.
-    :param weather: Warunki atmosferyczne (śnieg, wiatr, widoczność).
+    :param weather: Warunki atmosferyczne (nadpisują profil z config).
     :param routing_service: Opcjonalny własny serwis trasowania (domyślnie: GorceTrailRoutingService).
+    :param config: Opcjonalna konfiguracja SimulationConfig (z config/simulation_config.json).
+    :param weather_profile: Nazwa profilu pogody z config (np. "summer", "winter").
+    :param patrol_profile: Nazwa profilu patroli z config (np. "gopr_standard", "solo_legacy").
     :return: Obiekt SimulationResults z czasem reakcji i wskaźnikiem dopasowania J.
     """
+    resolved_quad_speed = (
+        quad_speed_factor
+        if quad_speed_factor is not None
+        else (config.staffing.quad_speed_factor if config is not None else 2.6)
+    )
+    resolved_standard_speed = (
+        standard_speed_factor
+        if standard_speed_factor is not None
+        else (config.staffing.professional_speed_factor if config is not None else 1.15)
+    )
+    resolved_volunteer_speed = (
+        volunteer_speed_factor
+        if volunteer_speed_factor is not None
+        else (config.staffing.volunteer_speed_factor if config is not None else 1.05)
+    )
+    resolved_tail_buffer = (
+        tail_buffer_min
+        if tail_buffer_min is not None
+        else (config.simulation.tail_buffer_min if config is not None else 240.0)
+    )
+    if weather is not None:
+        resolved_weather = weather
+    elif config is not None:
+        resolved_weather = config.get_weather(weather_profile)
+    elif weather_profile is not None:
+        resolved_weather = SimulationConfig.load_default().get_weather(weather_profile)
+    else:
+        resolved_weather = WeatherConditions(snow_cm=5.0, wind_kmh=20.0)
+    if patrol_policy is not None:
+        resolved_patrol_policy: Optional[PatrolPolicy] = patrol_policy
+    elif min_group_size is not None:
+        resolved_patrol_policy = None
+    elif config is not None:
+        resolved_patrol_policy = config.get_patrol_policy(patrol_profile)
+    else:
+        resolved_patrol_policy = None
+
     # 1. Klonowanie zdarzeń (nie modyfikujemy oryginalnego zbioru benchmarkowego)
     if isinstance(benchmark_incidents, BenchmarkDataset):
         incidents = benchmark_incidents.clone().incidents
@@ -413,8 +512,7 @@ def run_simulation_evaluation(
     if routing_service is not None:
         routing = routing_service
     else:
-        weather_cond = weather or WeatherConditions(snow_cm=5.0, wind_kmh=20.0)
-        routing = GorceTrailRoutingService(default_weather=weather_cond)
+        routing = GorceTrailRoutingService(default_weather=resolved_weather)
 
     # 3. Elastyczne powoływanie ratowników (obsługa listy RescueBase oraz słownika BaseStaffing)
     rescuers: List[Rescuer] = []
@@ -432,8 +530,10 @@ def run_simulation_evaluation(
                 rescuers=rescuers,
                 normalized_allocation=normalized_allocation,
                 rescuer_counter=rescuer_counter,
-                standard_speed_factor=standard_speed_factor,
-                quad_speed_factor=quad_speed_factor,
+                standard_speed_factor=resolved_standard_speed,
+                quad_speed_factor=resolved_quad_speed,
+                volunteer_speed_factor=resolved_volunteer_speed,
+                verbose=verbose,
             )
             total_fixed_cost += base_cost
     else:
@@ -447,8 +547,9 @@ def run_simulation_evaluation(
                     rescuers=rescuers,
                     normalized_allocation=normalized_allocation,
                     rescuer_counter=rescuer_counter,
-                    standard_speed_factor=standard_speed_factor,
-                    quad_speed_factor=quad_speed_factor,
+                    standard_speed_factor=resolved_standard_speed,
+                    quad_speed_factor=resolved_quad_speed,
+                    volunteer_speed_factor=resolved_volunteer_speed,
                 )
                 total_fixed_cost += base_cost
                 continue
@@ -466,8 +567,9 @@ def run_simulation_evaluation(
                     agent_id=f"GOPR_Zawodowy_{base_node[:6]}_{rescuer_counter}",
                     base_node=base_node,
                     routing_service=routing,
-                    speed_factor=standard_speed_factor,
-                    is_volunteer=False
+                    speed_factor=resolved_standard_speed,
+                    is_volunteer=False,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -479,8 +581,9 @@ def run_simulation_evaluation(
                     agent_id=f"GOPR_Ochotnik_{base_node[:6]}_{rescuer_counter}",
                     base_node=base_node,
                     routing_service=routing,
-                    speed_factor=1.05,
-                    is_volunteer=True
+                    speed_factor=resolved_volunteer_speed,
+                    is_volunteer=True,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -492,8 +595,9 @@ def run_simulation_evaluation(
                     agent_id=f"GOPR_Quad_{base_node[:6]}_{rescuer_counter}",
                     base_node=base_node,
                     routing_service=routing,
-                    speed_factor=quad_speed_factor,
-                    is_volunteer=False
+                    speed_factor=resolved_quad_speed,
+                    is_volunteer=False,
+                    verbose=verbose,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -502,8 +606,9 @@ def run_simulation_evaluation(
         env=env,
         rescuers=rescuers,
         routing_service=routing,
-        patrol_policy=patrol_policy,
+        patrol_policy=resolved_patrol_policy,
         min_group_size=min_group_size,
+        verbose=verbose,
     )
 
     # 4. Proces wprowadzający zdarzenia na osi czasu DES
@@ -516,11 +621,26 @@ def run_simulation_evaluation(
 
     env.process(incident_scheduler())
 
-    # 5. Czas trwania symulacji: moment ostatniego wezwania + bufor 240 minut
+    # 5. Czas trwania symulacji: moment ostatniego wezwania + bufor końcowy
     max_created = max((inc.created_at for inc in incidents), default=0.0)
-    sim_until = max_created + 240.0
+    sim_until = max_created + resolved_tail_buffer
 
-    env.run(until=sim_until)
+    # Tymczasowa podmiana pogody na przekazanym routing_service bez naruszania @lru_cache ścieżek A*
+    weather_explicitly_requested = (
+        weather is not None or weather_profile is not None or config is not None
+    )
+    restore_routing_weather = False
+    prev_routing_weather = None
+    if routing_service is not None and weather_explicitly_requested and hasattr(routing, "weather"):
+        prev_routing_weather = routing.weather
+        routing.weather = resolved_weather
+        restore_routing_weather = True
+
+    try:
+        env.run(until=sim_until)
+    finally:
+        if restore_routing_weather:
+            routing.weather = prev_routing_weather
 
     # 6. Agregacja metryk (z uwzględnieniem cenzurowania prawostronnego dla wezwań nieosiągniętych)
     response_times = [inc.response_time for inc in incidents if inc.response_time is not None]
@@ -530,11 +650,11 @@ def run_simulation_evaluation(
     ]
 
     effective_times = [
-        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, 240.0)
+        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, resolved_tail_buffer)
         for inc in incidents
     ]
     effective_critical_times = [
-        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, 240.0)
+        inc.response_time if inc.response_time is not None else max(sim_until - inc.created_at, resolved_tail_buffer)
         for inc in incidents
         if inc.priority == Priority.CRITICAL
     ]

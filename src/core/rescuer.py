@@ -32,6 +32,7 @@ class Rescuer:
         is_volunteer: bool = False,
         base: Optional["RescueBase"] = None,
         quad_speed_factor: float = 2.6,
+        verbose: bool = True,
     ):
         if routing_service is None:
             raise ValueError("Wymagane jest przekazanie routing_service do obiektu Rescuer.")
@@ -66,6 +67,11 @@ class Rescuer:
         self._needs_mobilization: bool = False
 
         self.dispatcher: Any = None
+        self.verbose: bool = bool(verbose)
+
+    def _log(self, message: str) -> None:
+        if self.verbose:
+            print(message)
 
     @property
     def is_using_quad(self) -> bool:
@@ -157,7 +163,7 @@ class Rescuer:
             and self.base.checkout_quad()
         ):
             self._using_base_quad = True
-            print(
+            self._log(
                 f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera quada z garażu bazy {self.base.name} "
                 f"(pozostało: {self.base.available_quads})."
             )
@@ -171,7 +177,7 @@ class Rescuer:
         ):
             self._carrying_stretcher = True
             incident.stretcher_holder = self.agent_id
-            print(
+            self._log(
                 f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera nosze alpejskie z magazynu bazy {self.base.name} "
                 f"(pozostało: {self.base.available_stretchers})."
             )
@@ -185,7 +191,7 @@ class Rescuer:
         ):
             self._carrying_aed = True
             incident.aed_holder = self.agent_id
-            print(
+            self._log(
                 f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera defibrylator AED z magazynu bazy {self.base.name} "
                 f"(pozostało: {self.base.available_aed})."
             )
@@ -328,7 +334,7 @@ class Rescuer:
                     self._mid_edge = None
                 else:
                     self._mid_edge = (u, v, new_frac)
-                print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
+                self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
         else:
             rem_time = max(0.0, frac * t_vu)
@@ -347,7 +353,7 @@ class Rescuer:
                     self._mid_edge = None
                 else:
                     self._mid_edge = (u, v, new_frac)
-                print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
+                self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
 
     def _travel_to(self, destination) -> Generator[Timeout, Any, bool]:
@@ -390,7 +396,7 @@ class Rescuer:
                 else:
                     self.current_node = u
                     self._mid_edge = (u, v, frac)
-                print(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
+                self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
         return True
 
@@ -418,9 +424,9 @@ class Rescuer:
                     self.state = RescuerState.MOBILIZING
                     self._remaining_mobilization = mob_delay
                     if self.is_volunteer:
-                        print(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja ({mob_delay:.1f} min)...")
+                        self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja ({mob_delay:.1f} min)...")
                     else:
-                        print(f"[{self.env.now:.1f} min] {self.agent_id}: Zbiórka zespołu w bazie ({mob_delay:.1f} min)...")
+                        self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Zbiórka zespołu w bazie ({mob_delay:.1f} min)...")
                     while self._remaining_mobilization > 1e-9:
                         t0 = self.env.now
                         try:
@@ -429,7 +435,7 @@ class Rescuer:
                         except simpy.Interrupt as inter:
                             elapsed = self.env.now - t0
                             self._remaining_mobilization = max(0.0, self._remaining_mobilization - elapsed)
-                            print(
+                            self._log(
                                 f"[{self.env.now:.1f} min] {self.agent_id}: Przekierowanie w trakcie mobilizacji! ({inter.cause})"
                             )
                             if self.current_incident is None:
@@ -444,7 +450,7 @@ class Rescuer:
                 incident = self.current_incident
                 # 2. EN_ROUTE: Marsz do poszkodowanego
                 self.state = RescuerState.EN_ROUTE
-                print(
+                self._log(
                     f"[{self.env.now:.1f} min] {self.agent_id}: Wyrusza do wypadku {incident.incident_id} (węzeł {incident.target_node})...")
                 reached_target = yield from self._travel_to(incident.target_node)
                 if not reached_target:
@@ -454,18 +460,18 @@ class Rescuer:
                 self.state = RescuerState.ON_SCENE
                 incident.register_arrival(self.env, self.agent_id)
                 arrived = len(incident._rescuer_arrival_map)
-                print(
+                self._log(
                     f"[{self.env.now:.1f} min] {self.agent_id}: Dotarł na miejsce wypadku {incident.incident_id} [{arrived}/{incident.required_rescuers} ratowników].")
                 # Czekamy na resztę zespołu (dla 1 ratownika przechodzi od razu):
                 yield incident.get_team_assembly_condition(self.env)
                 # Działania medyczne / pakowanie do noszy:
-                print(
+                self._log(
                     f"[{self.env.now:.1f} min] {self.agent_id}: Rozpoczyna działania ratownicze ({incident.rescue_duration} min)...")
                 yield self.env.timeout(incident.rescue_duration)
                 incident.is_resolved = True
                 if incident.resolved_time is None:
                     incident.resolved_time = self.env.now
-                print(f"[{self.env.now:.1f} min] {self.agent_id}: Zakończył akcję ratunkową {incident.incident_id}!")
+                self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Zakończył akcję ratunkową {incident.incident_id}!")
                 self.current_incident = None
                 # Sprawdzamy, czy dyspozytor ma kolejne zgłoszenie w kolejce:
                 if self.dispatcher and self.dispatcher.notify_rescuer_available(self):
@@ -473,7 +479,7 @@ class Rescuer:
             # 4. RETURNING: Brak zadań w kolejce -> powrót do bazy
             if self.current_node != self.base_node or self._mid_edge is not None:
                 self.state = RescuerState.RETURNING
-                print(f"[{self.env.now:.1f} min] {self.agent_id}: Wraca do bazy {self.base_node}...")
+                self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Wraca do bazy {self.base_node}...")
                 reached_base = yield from self._travel_to(self.base_node)
                 if not reached_base:
                     # Jeśli dotarł do bazy dokładnie w chwili przerwania, oddaje stary sprzęt przed nowym wyjazdem
@@ -487,7 +493,7 @@ class Rescuer:
             if self.patrol_group is not None:
                 self.patrol_group.remove_member(self)
             self.state = RescuerState.IDLE
-            print(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
+            self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
             # Jeśli coś wpadło do kolejki w ostatniej chwili:
             if self.dispatcher and self.dispatcher.notify_rescuer_available(self):
                 continue
