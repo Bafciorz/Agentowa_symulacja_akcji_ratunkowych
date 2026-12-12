@@ -145,6 +145,26 @@ Eksportowany i wczytywany przez `BenchmarkDataset.save_to_json(path)` / `Benchma
 ```
 *(Priorytety liczbowe: `1=LOW`, `2=MEDIUM`, `3=HIGH`, `4=CRITICAL`.)*
 
+### 4. Wynik optymalizatora baz (`optimized_bases.json` → `experiments/run_experiments.py`)
+`JsonAllocationProvider` (używany przez `--optimized-bases`) akceptuje dowolny z 3 formatów:
+```json
+{
+  "Schronisko_Turbacz": {"professionals": 4, "volunteers": 0, "quads": 0},
+  "Kowaniec_NowyTarg": {"professionals": 1, "volunteers": 3, "quads": 0},
+  "Lubomierz_Rzeki": {"professionals": 1, "volunteers": 3, "quads": 0}
+}
+```
+*(równoważnie: obiekt opakowany w `{"allocation": {...}, "metadata": {...}}` albo lista `[b.to_dict() for b in best_bases]`.)*
+
+Uruchomienie kampanii eksperymentalnej Monte Carlo (tabele JSON/CSV + wykresy PNG 300 DPI):
+```bash
+# Szybki przebieg na lekkim grafie (3 replikacje po 15 wypadków):
+python experiments/run_experiments.py --light-graph --replications 3 --incidents 15
+
+# Pełna kampania na grafie DEM .pkl z wynikiem optymalizatora:
+python experiments/run_experiments.py --replications 30 --incidents 50 --optimized-bases results/optimized_bases.json
+```
+
 ---
 
 ## Moduł Topografii, Siatki Terenu 3D i Szlaków Turystycznych
@@ -275,6 +295,7 @@ Agentowa_symulacja_akcji_ratunkowych/
 │   └── visualizers/             # Narzędzia wizualizacji 3D (Program 3)
 │       ├── terrain_visualizer.py      # Moduł renderujący Three.js (szlaki podświetlone na czerwono)
 │       └── visualize_terrain_3d.py    # Skrypt uruchomieniowy CLI wizualizacji 3D
+├── experiments/                 # Kampania eksperymentalna Monte Carlo (framework, raportowanie PNG/CSV/JSON, CLI)
 ├── notebooks/                   # Notatniki Jupyter (.ipynb)
 ├── src/                         # Moduły symulacji
 │   ├── core/                    # Silnik DES + ABM w SimPy (config, patrole, bazy RescueBase, ratownicy, dyspozytor, incydenty, generator stochastyczny)
