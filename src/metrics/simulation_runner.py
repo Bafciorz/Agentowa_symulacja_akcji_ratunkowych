@@ -464,11 +464,14 @@ def run_simulation_evaluation(
         if tail_buffer_min is not None
         else (config.simulation.tail_buffer_min if config is not None else 240.0)
     )
-    resolved_weather = (
-        weather
-        if weather is not None
-        else (config.get_weather(weather_profile) if config is not None else WeatherConditions(snow_cm=5.0, wind_kmh=20.0))
-    )
+    if weather is not None:
+        resolved_weather = weather
+    elif config is not None:
+        resolved_weather = config.get_weather(weather_profile)
+    elif weather_profile is not None:
+        resolved_weather = SimulationConfig.load_default().get_weather(weather_profile)
+    else:
+        resolved_weather = WeatherConditions(snow_cm=5.0, wind_kmh=20.0)
     if patrol_policy is not None:
         resolved_patrol_policy: Optional[PatrolPolicy] = patrol_policy
     elif min_group_size is not None:
@@ -610,7 +613,22 @@ def run_simulation_evaluation(
     max_created = max((inc.created_at for inc in incidents), default=0.0)
     sim_until = max_created + resolved_tail_buffer
 
-    env.run(until=sim_until)
+    # Tymczasowa podmiana pogody na przekazanym routing_service bez naruszania @lru_cache ścieżek A*
+    weather_explicitly_requested = (
+        weather is not None or weather_profile is not None or config is not None
+    )
+    restore_routing_weather = False
+    prev_routing_weather = None
+    if routing_service is not None and weather_explicitly_requested and hasattr(routing, "weather"):
+        prev_routing_weather = routing.weather
+        routing.weather = resolved_weather
+        restore_routing_weather = True
+
+    try:
+        env.run(until=sim_until)
+    finally:
+        if restore_routing_weather:
+            routing.weather = prev_routing_weather
 
     # 6. Agregacja metryk (z uwzględnieniem cenzurowania prawostronnego dla wezwań nieosiągniętych)
     response_times = [inc.response_time for inc in incidents if inc.response_time is not None]

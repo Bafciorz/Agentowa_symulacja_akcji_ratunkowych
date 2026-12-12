@@ -368,3 +368,31 @@ def test_prune_disconnected_quad_islands_from_trail_network():
         routing.get_path("T0", "Island_B", is_quad=True)
     # Pieszy ratownik nadal dociera na śródleśną polanę bez problemu
     assert routing.get_path("T0", "Island_B", is_quad=False) == ["T0", "T1", "M_Near", "Island_A", "Island_B"]
+
+
+def test_terrain_routing_default_weather_and_explicit_override():
+    """
+    Weryfikuje obsługę default_weather (self.weather) w TerrainRoutingService:
+    - gdy weather=None, get_edge_travel_time / get_total_time / legacy używają self.weather,
+    - jawnie przekazany argument weather=... nadpisuje self.weather.
+    """
+    G = nx.DiGraph()
+    G.add_node("A", x_metric=0.0, y_metric=0.0, z=900.0)
+    G.add_node("B", x_metric=100.0, y_metric=0.0, z=900.0)
+    G.add_edge("A", "B", distance_2d=100.0, elevation_change=0.0, on_path=True, eta_roughness=1.0)
+
+    ideal = WeatherConditions()
+    snow = WeatherConditions(snow_cm=20.0)  # env_modifier = 0.5
+
+    routing_ideal = TerrainRoutingService(G, default_weather=ideal)
+    routing_snow = TerrainRoutingService(G, default_weather=snow)
+
+    t_ideal = routing_ideal.get_edge_travel_time("A", "B")
+    t_snow_default = routing_snow.get_edge_travel_time("A", "B")
+    assert t_snow_default == pytest.approx(t_ideal / 0.5)
+    assert routing_snow.get_total_time("A", "B") == pytest.approx(t_snow_default)
+    assert routing_snow.get_edge_travel_time_legacy("A", "B") == pytest.approx(t_snow_default)
+
+    # Jawny argument weather nadpisuje domyślną pogodę serwisu
+    assert routing_snow.get_edge_travel_time("A", "B", weather=ideal) == pytest.approx(t_ideal)
+    assert routing_snow.get_total_time("A", "B", weather=ideal) == pytest.approx(t_ideal)
