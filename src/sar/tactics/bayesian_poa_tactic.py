@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from src.routing.routing_interface import AbstractRoutingService
+from src.routing.terrain_geometry import IMPASSABLE_WATER_TYPES
 from src.sar.coordination.search_context import SearchOperationContext
 from src.sar.tactics.tactic_interface import AbstractSearchTactic, NodeId
 
@@ -63,6 +64,8 @@ class BayesianPOASearchTactic(AbstractSearchTactic):
             for cand_node, poa in context.poa_model.top_candidate_nodes(limit=self.candidate_limit):
                 if cand_node == current_node or cand_node not in graph:
                     continue
+                if graph.nodes[cand_node].get("water_type") in IMPASSABLE_WATER_TYPES:
+                    continue
                 if poa <= 0.0 or self._is_claimed_by_other(group_id, cand_node, context):
                     continue
 
@@ -79,18 +82,19 @@ class BayesianPOASearchTactic(AbstractSearchTactic):
 
         scored_targets.sort(key=lambda item: item[0], reverse=True)
         for _, target_node in scored_targets:
-            if graph.has_edge(current_node, target_node):
+            if self._is_passable_edge(graph, current_node, target_node):
                 return target_node
             next_hop = self._step_toward(current_node, target_node, routing_service, is_quad=False)
-            if next_hop is not None:
+            if next_hop is not None and self._is_passable_edge(graph, current_node, next_hop):
                 return next_hop
 
-        # Fallback: najrzadziej odwiedzony sąsiad (taktyka końcowa nie zablokuje patrolu w połowie tury)
-        neighbors = [
-            nb for nb in graph.successors(current_node) if not self._is_claimed_by_other(group_id, nb, context)
+        # Fallback: najrzadziej odwiedzony przechodni sąsiad (nigdy nie wchodzi na rzekę/zbiornik)
+        passable_neighbors = [
+            nb for nb in graph.successors(current_node) if self._is_passable_edge(graph, current_node, nb)
         ]
+        neighbors = [nb for nb in passable_neighbors if not self._is_claimed_by_other(group_id, nb, context)]
         if not neighbors:
-            neighbors = list(graph.successors(current_node))
+            neighbors = passable_neighbors
         if not neighbors:
             return None
 

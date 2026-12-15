@@ -11,6 +11,7 @@ Implementacja ewaluatora kwalifikowalności patroli dla `Dispatcher` (`DispatchE
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Optional, Sequence
 
 from src.core.dispatch.eligibility_interface import (
@@ -26,6 +27,7 @@ from src.core.equipment.equipment_interface import AbstractEquipmentRequirementP
 from src.core.equipment.equipment_policy import GOPREquipmentRequirementPolicy
 from src.core.evacuation.evacuation_interface import EvacuationKinematicsConfig
 from src.core.incident import Priority
+from src.core.mobility.quad_interface import QuadGaragePolicyConfig
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
 
@@ -163,7 +165,23 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
                 evacuation_speed_factor = None
 
             qc = getattr(rescuer, "active_quad_controller", None)
-            is_mounted = bool(getattr(rescuer, "is_using_quad", False) and not getattr(rescuer, "disable_quads", False))
+            quads_disabled = bool(getattr(rescuer, "disable_quads", False))
+            same_base_unit = len({id(getattr(r, "base", None)) for r in unit}) == 1
+            needed_quads = (
+                qc.required_quads_for_group(team_size)
+                if qc is not None
+                else int(math.ceil(team_size / max(1, QuadGaragePolicyConfig().quad_capacity)))
+            )
+            can_checkout_base_quad = (
+                at_home_base
+                and same_base_unit
+                and not quads_disabled
+                and rescuer.base.available_quads >= needed_quads
+            )
+            is_mounted = bool(
+                not quads_disabled
+                and (getattr(rescuer, "is_using_quad", False) or can_checkout_base_quad)
+            )
             parked_node = qc.parked_at_node if qc is not None else None
 
             est_kj = self.energy_estimator.estimate_full_mission_kj(

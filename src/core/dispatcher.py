@@ -229,6 +229,38 @@ class Dispatcher:
             for r in unit
         )
 
+    def _must_stay_atomic(self, unit: Sequence[Rescuer]) -> bool:
+        """
+        Sprawdza, czy patrol znajdujący się poza bazą macierzystą musi zostać przekierowany atomowo
+        jako całość (aktywny/zaparkowany quad, trwająca faza `SEARCHING` albo niesiony sprzęt specjalistyczny).
+        """
+        if not unit or self._is_unit_at_home_base(unit):
+            return False
+        for r in unit:
+            if r.state == RescuerState.SEARCHING or r.has_stretcher or r.has_aed:
+                return True
+            qc = getattr(r, "active_quad_controller", None)
+            if qc is not None and (qc.checked_out_quads > 0 or qc.parked_at_node is not None):
+                return True
+        return False
+
+    def _select_safe_take_count(self, cluster: Sequence[Rescuer], desired: int, min_unit: int) -> int:
+        """
+        Wyznacza bezpieczną liczbę ratowników do pobrania z klastra:
+        - w bazie macierzystej pozwala zostawić dowolną liczbę dyżurnych (`IDLE`),
+        - w terenie nie rozbija patrolu z quadem/sprzętem/`SEARCHING` oraz przy `allow_solo_departure=False`
+          nie pozostawia samotnej reszty `0 < len(cluster) - take < min_unit` w górach.
+        """
+        n = len(cluster)
+        take = min(n, max(1, int(desired)))
+        if take >= n or self._is_unit_at_home_base(cluster):
+            return take
+        if self._must_stay_atomic(cluster):
+            return n
+        if not self.patrol_policy.allow_solo_departure and (n - take) < min_unit:
+            return n
+        return take
+
     def _estimate_cluster_eta(self, members: List[Rescuer], target_node: Any) -> float:
         """
         Autorytatywne wyznaczanie ETA [min] klastra/patrolu z uwzględnieniem wolnych quadów w garażu,
@@ -383,7 +415,15 @@ class Dispatcher:
         dispatched_total = 0
 
         # 1. Formowanie spójnych grup z tych samych baz / punktów w terenie z oceną kwalifikowalności
+        is_search_incident = str(incident.incident_type).upper() == "SEARCH"
         while needed > 0 and remaining_pool:
+            # Przy zakazie wyjść solo (min_unit > 1), dla akcji wymagających zbiórki AllOf (poza SEARCH),
+            # gdy brakuje < min_unit osób (np. 1 do 4-os. noszy), wysyłamy bezpieczną parę wsparcia (min_unit).
+            effective_needed = (
+                needed
+                if (self.patrol_policy.allow_solo_departure or is_search_incident)
+                else max(needed, min_unit)
+            )
             evaluated_clusters = self._evaluate_candidate_clusters(remaining_pool, incident)
             full_clusters = [
                 (cluster, verdict)
@@ -414,12 +454,13 @@ class Dispatcher:
             ):
                 fr_cluster = fr_clusters[0][0]
                 base_cluster = equipped_base_clusters[0][0]
-                trail_take = (
-                    min(len(fr_cluster), max(min_unit, needed - min_unit))
-                    if needed > min_unit
-                    else min(len(fr_cluster), min_unit)
+                desired_trail = (
+                    max(min_unit, effective_needed - min_unit)
+                    if effective_needed > min_unit
+                    else min_unit
                 )
-                base_take = min(len(base_cluster), max(min_unit, needed - trail_take))
+                trail_take = self._select_safe_take_count(fr_cluster, desired=desired_trail, min_unit=min_unit)
+                base_take = min(len(base_cluster), max(min_unit, effective_needed - trail_take))
                 trail_unit = fr_cluster[:trail_take]
                 base_unit = base_cluster[:base_take]
                 count = self._dispatch_first_responder_and_equipment_team(trail_unit, base_unit, incident)
@@ -430,12 +471,13 @@ class Dispatcher:
                 needed = max(0, incident.required_rescuers - len(incident.assigned_rescuers))
                 continue
 
-            # A. Szukamy jednej lokalizacji mogącej wystawić pełny wymagany zespół (needed)
+            # A. Szukamy jednej lokalizacji mogącej wystawić pełny wymagany zespół (effective_needed)
             full_candidates: List[Tuple[float, List[Rescuer]]] = []
             for cluster, _ in full_clusters:
-                if len(cluster) >= needed and needed >= min_unit:
+                if len(cluster) >= effective_needed and effective_needed >= min_unit:
+                    take = self._select_safe_take_count(cluster, desired=effective_needed, min_unit=min_unit)
                     ordered = sorted(cluster, key=lambda r: self._estimate_rescuer_eta(r, incident.target_node))
-                    chosen = ordered[:needed]
+                    chosen = ordered[:take]
                     full_candidates.append((self._estimate_cluster_eta(chosen, incident.target_node), chosen))
 
             if full_candidates:
@@ -454,15 +496,16 @@ class Dispatcher:
                 c = len(cluster)
                 if c < min_unit:
                     continue
-                if c >= needed:
-                    take = needed
-                elif (needed - c) >= min_unit:
-                    take = c
-                elif (needed - min_unit) >= min_unit:
-                    take = min(c, needed - min_unit)
+                if c >= effective_needed:
+                    raw_take = effective_needed
+                elif (effective_needed - c) >= min_unit:
+                    raw_take = c
+                elif (effective_needed - min_unit) >= min_unit:
+                    raw_take = min(c, effective_needed - min_unit)
                 else:
-                    take = c
+                    raw_take = c
 
+                take = self._select_safe_take_count(cluster, desired=raw_take, min_unit=min_unit)
                 if take < min_unit:
                     continue
 
@@ -624,9 +667,14 @@ class Dispatcher:
                 ),
             )
 
-            # Jeśli grupa jest wystarczająco duża (np. 4-osobowa, potrzeba 2), odłączamy bezpieczną podgrupę;
-            # w przeciwnym razie przekierowujemy całą grupę atomowo, aby nikt nie został sam!
-            if needed >= min_size and (len(victim_unit) - needed) >= min_size:
+            # Jeśli grupa w terenie nie niesie sprzętu/quada i nie jest w SEARCHING, a po odłączeniu
+            # zostaje pełna bezpieczna podgrupa (>= min_size), można ją podzielić; w przeciwnym razie
+            # przekierowujemy całą grupę atomowo (ochrona BHP, quadów i lidera GroupStepCoordinator).
+            if (
+                not self._must_stay_atomic(victim_unit)
+                and needed >= min_size
+                and (len(victim_unit) - needed) >= min_size
+            ):
                 to_redirect = victim_unit[:needed]
             else:
                 to_redirect = list(victim_unit)
@@ -655,10 +703,11 @@ class Dispatcher:
                     r.patrol_group.remove_member(r)
                 old_incident.release_preempted_rescuer(r.agent_id)
 
-            if old_group is not None and old_group.step_coordinator is not None:
-                old_group.step_coordinator.cancel_pending(f"Triage: {critical_incident.incident_id}")
-            if old_incident.search_context is not None and old_group_id is not None:
-                old_incident.search_context.release_group_claim(old_group_id)
+            if old_group is not None and old_group.size == 0:
+                if old_group.step_coordinator is not None:
+                    old_group.step_coordinator.cancel_pending(f"Triage: {critical_incident.incident_id}")
+                if old_incident.search_context is not None and old_group_id is not None:
+                    old_incident.search_context.release_group_claim(old_group_id)
 
             if old_incident not in self.pending_incidents and not old_incident.is_resolved:
                 self.pending_incidents.append(old_incident)
@@ -850,12 +899,36 @@ class Dispatcher:
         for rescuer in available:
             clusters_map[self._location_key(rescuer)].append(rescuer)
 
-        ordered_clusters: List[List[Rescuer]] = [
-            sorted(cluster, key=lambda r: self._estimate_rescuer_eta(r, incident.target_node))
-            for cluster in clusters_map.values()
-        ]
-
+        now_min = float(self.env.now)
         min_unit = 1 if self.patrol_policy.allow_solo_departure else self.patrol_policy.min_patrol_size
+
+        ordered_clusters: List[List[Rescuer]] = []
+        for cluster in clusters_map.values():
+            # W bazie macierzystej jeden zmęczony ratownik (< 30% glikogenu) nie może „zatruwać”
+            # wypoczętej części załogi — odfiltrowujemy regenerujących się, jeśli zostają wypoczęci ratownicy.
+            if self._is_unit_at_home_base(cluster):
+                rested = [
+                    r
+                    for r in cluster
+                    if getattr(r, "energy_tracker", None) is None
+                    or r.energy_tracker.energy_ratio(now_min) >= r.energy_tracker.physiology.fatigue_threshold_ratio
+                ]
+                if len(rested) >= min_unit:
+                    cluster = rested
+            ordered_clusters.append(
+                sorted(
+                    cluster,
+                    key=lambda r: (
+                        self._estimate_rescuer_eta(r, incident.target_node),
+                        -(
+                            r.energy_tracker.energy_ratio(now_min)
+                            if getattr(r, "energy_tracker", None) is not None
+                            else 1.0
+                        ),
+                    ),
+                )
+            )
+
         best_base_eta, _ = self._find_best_equipped_base_unit(
             ordered_clusters, incident, min_size=min_unit
         )
@@ -869,7 +942,7 @@ class Dispatcher:
                 incident=incident,
                 fleet=self.rescuers,
                 routing_service=self.routing_service,
-                now_min=float(self.env.now),
+                now_min=now_min,
                 best_equipped_base_eta_min=best_base_eta,
                 weather=self.weather,
             )

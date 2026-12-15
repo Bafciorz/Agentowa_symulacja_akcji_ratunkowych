@@ -55,11 +55,13 @@ class SearchOperationContext:
         routing_service: AbstractRoutingService,
         lpb_simulator: Optional[AbstractLostPersonSimulator] = None,
         weather: Optional[WeatherConditions] = None,
+        poa_num_samples: int = 48,
+        poa_seed_offset: int = 10007,
     ) -> LostPerson:
         """
         Jednorazowo wyznacza końcową pozycję zaginionego (*One-Shot LPB*) dla horyzontu
         `spec.report_delay_min + elapsed_since_report_min`, inicjalizuje `found_event` oraz `poa_model`
-        (Monte Carlo 48 próbek na deterministycznym RNG pochodnym od `spec.lpb_seed`).
+        (Monte Carlo `poa_num_samples` próbek na deterministycznym RNG pochodnym od `spec.lpb_seed`).
         """
         if self.found_event is None:
             self.found_event = env.event()
@@ -99,7 +101,7 @@ class SearchOperationContext:
             )
             if self.poa_model is None:
                 self.poa_model = BayesianPOAModel()
-                poa_rng = np.random.default_rng(int(self.spec.lpb_seed) + 10007)
+                poa_rng = np.random.default_rng(int(self.spec.lpb_seed) + int(poa_seed_offset))
                 self.poa_model.initialize_from_lpb(
                     graph=graph,
                     lkp_node=self.lkp_node,
@@ -108,7 +110,7 @@ class SearchOperationContext:
                     lpb_simulator=active_simulator,
                     has_flashlight=self.spec.has_flashlight,
                     initial_energy_kj=self.spec.initial_energy_kj,
-                    num_samples=48,
+                    num_samples=max(1, int(poa_num_samples)),
                     weather=weather,
                     rng=poa_rng,
                 )

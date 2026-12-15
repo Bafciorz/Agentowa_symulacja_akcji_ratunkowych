@@ -66,6 +66,8 @@ class DrainageSearchTactic(AbstractSearchTactic):
             for nb in graph.successors(node):
                 if nb in seen:
                     continue
+                if not self._is_passable_edge(graph, node, nb):
+                    continue
                 if not self._is_within_radius(graph, context.lkp_node, nb, self.max_radius_m):
                     continue
 
@@ -114,6 +116,8 @@ class DrainageSearchTactic(AbstractSearchTactic):
         weights: List[float] = []
 
         for nb in graph.successors(current_node):
+            if not self._is_passable_edge(graph, current_node, nb):
+                continue
             if nb in context.visited_nodes:
                 continue
             if self._is_claimed_by_other(group_id, nb, context):

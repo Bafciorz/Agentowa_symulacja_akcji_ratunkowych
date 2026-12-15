@@ -19,7 +19,7 @@ import numpy as np
 
 from src.routing.rescuee.rescuee_state import LostPersonCategory
 from src.routing.routing_interface import AbstractRoutingService
-from src.routing.terrain_geometry import get_node_xy
+from src.routing.terrain_geometry import IMPASSABLE_WATER_TYPES, get_node_xy, is_passable_foot_edge
 from src.sar.coordination.search_context import SearchOperationContext
 
 NodeId = Union[int, str]
@@ -124,11 +124,18 @@ class AbstractSearchTactic(ABC):
         return False
 
     @staticmethod
+    def _is_passable_edge(graph: nx.DiGraph, u: NodeId, v: NodeId) -> bool:
+        """Zwraca `True`, jeśli krawędź `u -> v` nie wchodzi na nieprzekraczalną rzekę ani zbiornik wodny."""
+        return is_passable_foot_edge(graph, u, v)
+
+    @staticmethod
     def _is_water_node(graph: nx.DiGraph, node_id: NodeId) -> bool:
-        """Sprawdza, czy węzeł reprezentuje ciek wodny lub jego strefę przybrzeżną (spójnie z modelem LPB)."""
+        """Sprawdza, czy węzeł reprezentuje przechodni ciek wodny lub strefę przybrzeżną (spójnie z modelem LPB)."""
         if node_id not in graph:
             return False
         data = graph.nodes[node_id]
+        if data.get("water_type") in IMPASSABLE_WATER_TYPES:
+            return False
         if data.get("is_stream") or data.get("near_water"):
             return True
         try:

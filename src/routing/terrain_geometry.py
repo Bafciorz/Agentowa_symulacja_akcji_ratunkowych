@@ -12,6 +12,23 @@ from typing import Optional, Tuple, Union
 import networkx as nx
 
 NodeId = Union[int, str]
+IMPASSABLE_WATER_TYPES = frozenset({"river", "water_body"})
+
+
+def is_passable_foot_edge(graph: nx.DiGraph, u: NodeId, v: NodeId) -> bool:
+    """
+    Sprawdza, czy krawędź `u -> v` i węzeł docelowy `v` są fizycznie przechodnie pieszo
+    (blokuje nieprzekraczalne rzeki `'river'` oraz zbiorniki wodne `'water_body'`, spójnie z `TerrainRoutingService`).
+    """
+    if not graph.has_edge(u, v):
+        return False
+    edge_data = graph.get_edge_data(u, v) or {}
+    if edge_data.get("edge_type") in IMPASSABLE_WATER_TYPES:
+        return False
+    node_data = graph.nodes[v]
+    if node_data.get("water_type") in IMPASSABLE_WATER_TYPES:
+        return False
+    return True
 
 
 @dataclass(frozen=True)

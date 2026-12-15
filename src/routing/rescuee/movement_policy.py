@@ -6,7 +6,7 @@ import networkx as nx
 import numpy as np
 
 from src.routing.rescuee.rescuee_state import RescueeBehaviorState, RescueeState
-from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry, get_node_xy
+from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry, get_node_xy, is_passable_foot_edge
 from src.routing.weather_conditions import WeatherConditions
 
 
@@ -95,7 +95,10 @@ class TerrainEnergyMovementPolicy(AbstractMovementPolicy):
         if not state.is_mobile or (state.energy is not None and state.energy <= 0.0):
             return MovementDecision(None, RescueeBehaviorState.IMMOBILIZED)
 
-        neighbors = list(graph.neighbors(state.current_node))
+        neighbors = [
+            nb for nb in graph.neighbors(state.current_node)
+            if is_passable_foot_edge(graph, state.current_node, nb)
+        ]
         if not neighbors:
             return MovementDecision(None, RescueeBehaviorState.IMMOBILIZED)
 

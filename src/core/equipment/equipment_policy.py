@@ -48,10 +48,16 @@ class GOPREquipmentRequirementPolicy(AbstractEquipmentRequirementPolicy):
         if incident.priority == Priority.CRITICAL or inc_type == "CRITICAL_CARDIAC":
             req.add(EquipmentItem.AED)
 
+        # Używamy pierwotnego zapotrzebowania medycznego (sprzed podniesienia rozmiaru patrolu przez BHP)
+        med_required = int(getattr(incident, "medical_required_rescuers", incident.required_rescuers))
         if (
             incident.priority == Priority.HIGH
             or inc_type == "MAJOR_TRAUMA"
-            or (inc_type != "SEARCH" and incident.required_rescuers >= 2)
+            or (
+                inc_type not in ("SEARCH", "MINOR_INJURY", "CRITICAL_CARDIAC")
+                and incident.priority >= Priority.MEDIUM
+                and med_required >= 2
+            )
         ):
             req.add(EquipmentItem.STRETCHER)
 

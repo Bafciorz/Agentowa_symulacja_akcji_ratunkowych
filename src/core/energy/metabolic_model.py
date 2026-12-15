@@ -78,12 +78,16 @@ class PandolfRescuerMetabolicModel(AbstractRescuerMetabolicModel):
         eta: float,
     ) -> float:
         """
-        Oblicza moc metaboliczną [W] marszu w dół (`grade_pct < 0`) wg poprawki USARIEM
-        Santee et al. (2001) z płynnym przejściem C0 dla łagodnych spadków (-2% < G < 0%)
-        oraz ograniczeniem dolnym do kosztu stania z obciążeniem `M_stand`.
+        Oblicza moc metaboliczną [W] marszu w dół (`grade_pct < 0`):
+        - na łagodnych spadkach `(-2%, 0%)`: płynne sklejenie C0 z kosztem marszu płaskiego,
+        - w skalibrowanej dziedzinie USARIEM `[-12%, -2%]`: równanie Santee et al. (2001),
+        - na stromych zejściach górskich (`grade_pct < -12%`): liniowy wzrost kosztu hamowania
+          ekscentrycznego proporcjonalny do prędkości `v_ms` (Minetti 2002 / Looney et al. 2019),
+          z ograniczeniem dolnym `M_stand` oraz górnym `M_uphill(|G|)` (zejście nigdy nie przekracza podejścia).
         """
         m_stand = 1.5 * w_kg + 2.0 * (w_kg + l_kg) * ((l_kg / w_kg) ** 2)
         m_level = m_stand + eta * (w_kg + l_kg) * (1.5 * (v_ms ** 2))
+        m_uphill_cap = m_level + eta * (w_kg + l_kg) * (0.35 * v_ms * abs(grade_pct))
 
         def raw_santee(g_neg: float) -> float:
             m_pandolf_signed = m_level + eta * (w_kg + l_kg) * (0.35 * v_ms * g_neg)
@@ -94,13 +98,21 @@ class PandolfRescuerMetabolicModel(AbstractRescuerMetabolicModel):
             )
             return max(m_stand, m_pandolf_signed - c_down)
 
-        # Płynne sklejenie w przedziale (-2%, 0%) eliminujące skok ~5% wzoru Santee w G = 0-
+        # 1. Płynne sklejenie w przedziale (-2%, 0%) eliminujące skok ~5% wzoru Santee w G = 0-
         if -2.0 < grade_pct < 0.0:
             alpha = abs(grade_pct) / 2.0
             m_at_minus2 = raw_santee(-2.0)
-            return max(m_stand, (1.0 - alpha) * m_level + alpha * m_at_minus2)
+            return max(m_stand, min(m_uphill_cap, (1.0 - alpha) * m_level + alpha * m_at_minus2))
 
-        return raw_santee(grade_pct)
+        # 2. Skalibrowana dziedzina Santee et al. (2001): [-12%, -2%]
+        if grade_pct >= -12.0:
+            return max(m_stand, min(m_uphill_cap, raw_santee(grade_pct)))
+
+        # 3. Strome zejścia (< -12%): hamowanie ekscentryczne proporcjonalne do prędkości (Minetti 2002 / Looney 2019)
+        m_at_minus12 = raw_santee(-12.0)
+        extra_pct = min(abs(grade_pct) - 12.0, 45.0)
+        eccentric_braking_w = eta * (w_kg + l_kg) * v_ms * 0.18 * extra_pct
+        return max(m_stand, min(m_uphill_cap, m_at_minus12 + eccentric_braking_w))
 
     def calculate_walking_energy_kj(
         self,

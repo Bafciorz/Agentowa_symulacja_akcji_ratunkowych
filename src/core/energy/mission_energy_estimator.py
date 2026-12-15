@@ -14,6 +14,7 @@ from src.core.energy.energy_interface import (
 )
 from src.core.energy.metabolic_model import PandolfRescuerMetabolicModel
 from src.core.evacuation.evacuation_interface import EvacuationKinematicsConfig
+from src.routing.rescuer.quad_route_planner import AbstractQuadRoutePlanner, QuadRoutePlanner
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry
 from src.routing.weather_conditions import WeatherConditions
@@ -25,8 +26,13 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
     płaskiej geometrii dla abstrakcyjnych serwisów testowych `MockRoutingService` bez grafu `nx.DiGraph`).
     """
 
-    def __init__(self, metabolic_model: Optional[AbstractRescuerMetabolicModel] = None) -> None:
+    def __init__(
+        self,
+        metabolic_model: Optional[AbstractRescuerMetabolicModel] = None,
+        quad_route_planner: Optional[AbstractQuadRoutePlanner] = None,
+    ) -> None:
         self.metabolic_model: AbstractRescuerMetabolicModel = metabolic_model or PandolfRescuerMetabolicModel()
+        self.quad_route_planner: AbstractQuadRoutePlanner = quad_route_planner or QuadRoutePlanner()
 
     def _resolve_edge_geometry(
         self,
@@ -231,20 +237,64 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         """
         active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
 
-        # 1. Dojście / dojazd do miejsca zdarzenia
-        outbound_quad = bool(is_quad_mounted and routing_service.is_quad_accessible(start_node, target_node))
-        outbound_speed = quad_speed_factor if outbound_quad else foot_speed_factor
-        outbound_path = self._safe_path(
-            start_node, target_node, routing_service, outbound_speed, is_quad=outbound_quad
-        )
-        e_outbound = self.estimate_path_kj(
-            outbound_path,
-            routing_service,
-            outbound_speed,
-            outbound_load_kg,
-            is_quad_mounted=outbound_quad,
-            weather=active_weather,
-        )
+        # 1. Dojście / dojazd do miejsca zdarzenia (z uwzględnieniem pełnego ATV oraz Park & Hike)
+        outbound_full_quad = False
+        park_and_hike_dismount: Optional[NodeId] = None
+        if is_quad_mounted and start_node != target_node:
+            plan = self.quad_route_planner.plan_route(
+                origin=start_node,
+                destination=target_node,
+                routing_service=routing_service,
+                quad_speed_factor=max(foot_speed_factor, quad_speed_factor),
+                foot_speed_factor=foot_speed_factor,
+                weather=active_weather,
+            )
+            if plan.use_quad and plan.dismount_node is not None:
+                e_quad_leg = self.metabolic_model.calculate_atv_riding_energy_kj(
+                    duration_min=plan.quad_leg_time_min,
+                    weather=active_weather,
+                )
+                if plan.dismount_node == target_node:
+                    outbound_full_quad = True
+                    e_outbound = e_quad_leg
+                else:
+                    park_and_hike_dismount = plan.dismount_node
+                    foot_leg_path = self._safe_path(
+                        plan.dismount_node, target_node, routing_service, foot_speed_factor, is_quad=False
+                    )
+                    e_foot_leg = self.estimate_path_kj(
+                        foot_leg_path,
+                        routing_service,
+                        foot_speed_factor,
+                        outbound_load_kg,
+                        is_quad_mounted=False,
+                        weather=active_weather,
+                    )
+                    e_outbound = e_quad_leg + e_foot_leg
+            else:
+                outbound_path = self._safe_path(
+                    start_node, target_node, routing_service, foot_speed_factor, is_quad=False
+                )
+                e_outbound = self.estimate_path_kj(
+                    outbound_path,
+                    routing_service,
+                    foot_speed_factor,
+                    outbound_load_kg,
+                    is_quad_mounted=False,
+                    weather=active_weather,
+                )
+        else:
+            outbound_path = self._safe_path(
+                start_node, target_node, routing_service, foot_speed_factor, is_quad=False
+            )
+            e_outbound = self.estimate_path_kj(
+                outbound_path,
+                routing_service,
+                foot_speed_factor,
+                outbound_load_kg,
+                is_quad_mounted=False,
+                weather=active_weather,
+            )
 
         # 2. Praca ratownicza na miejscu zdarzenia
         e_scene = self.metabolic_model.calculate_stationary_work_energy_kj(
@@ -270,12 +320,14 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
             )
             return_origin = handoff_base_node
 
-        # 4. Powrót do bazy macierzystej (uwzględniając quada lub zaparkowany pojazd w terenie)
-        return_mounted = bool(outbound_quad and handoff_base_node is None)
+        # 4. Powrót do bazy macierzystej (uwzględniając quada lub zaparkowany pojazd z Park & Hike)
+        return_mounted = bool(outbound_full_quad and handoff_base_node is None)
         effective_parked = parked_quad_node
-        if is_quad_mounted and not outbound_quad and effective_parked is None:
+        if park_and_hike_dismount is not None and effective_parked is None:
+            effective_parked = park_and_hike_dismount
+        elif is_quad_mounted and not outbound_full_quad and effective_parked is None:
             effective_parked = start_node
-        elif outbound_quad and handoff_base_node is not None and effective_parked is None:
+        elif outbound_full_quad and handoff_base_node is not None and effective_parked is None:
             effective_parked = target_node
 
         e_return = self.estimate_return_to_base_kj(

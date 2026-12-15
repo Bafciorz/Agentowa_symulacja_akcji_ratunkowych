@@ -205,3 +205,45 @@ def test_dispatcher_prefers_base_with_quad_in_group_mode_and_preserves_mixed_per
     disp2.handle_incident(inc2)
     env2.run(until=1.0)
     assert r_perm.is_using_quad is True and r_foot.is_using_quad is True
+
+
+def test_park_and_hike_recovers_quad_even_after_foot_evacuation_to_home_base():
+    """
+    Regresja wycieku quada: patrol jedzie Park & Hike do Doliny Kamienicy (parkuje quada w Kudłoniu),
+    a następnie ewakuuje poszkodowanego w noszach pieszo prosto do własnej bazy macierzystej Turbacz.
+    Mimo fizycznego dotarcia do `base_node` patrol musi wrócić po zaparkowanego quada i oddać go do garażu.
+    """
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+    base = RescueBase(
+        base_id="Schronisko_Turbacz",
+        name="Schronisko PTTK Turbacz",
+        lat=49.5428,
+        lon=20.1116,
+        node_id="Schronisko_Turbacz",
+        professionals=2,
+        quads=1,
+        stretchers=1,
+        has_ambulance_access=True,
+    )
+    base.reset_runtime_resources(env)
+
+    r1 = Rescuer(env, "GOPR_1", routing_service=routing, base=base, quad_speed_factor=2.6)
+    r2 = Rescuer(env, "GOPR_2", routing_service=routing, base=base, quad_speed_factor=2.6)
+    disp = Dispatcher(env, [r1, r2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
+
+    inc = Incident(
+        "W_PH_EVAC_HOME",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        priority=Priority.HIGH,
+        incident_type="MAJOR_TRAUMA",
+        rescue_duration=5.0,
+    )
+    disp.handle_incident(inc)
+    env.run(until=600.0)
+
+    assert inc.is_resolved is True
+    assert inc.is_evacuated is True
+    assert r1.state == RescuerState.IDLE and r2.state == RescuerState.IDLE
+    assert base.available_quads == 1
+    assert base.available_stretchers == 1

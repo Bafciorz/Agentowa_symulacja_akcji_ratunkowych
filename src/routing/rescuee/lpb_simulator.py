@@ -11,7 +11,7 @@ from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
 from src.routing.rescuee.energy_model import AbstractEnergyModel, PandolfEnergyModel
 from src.routing.rescuee.movement_policy import compute_direction_weight
-from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry
+from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry, is_passable_foot_edge
 from src.routing.rescuee.rescuee_state import (
     InjurySeverity,
     LostPersonCategory,
@@ -422,7 +422,10 @@ class LPBLostPersonSimulator(AbstractLostPersonSimulator):
         local_rng = rng if rng is not None else np.random.default_rng()
         profile = CATEGORY_PROFILES[state.category]
 
-        neighbors = list(self.graph.successors(state.current_node))
+        neighbors = [
+            nb for nb in self.graph.successors(state.current_node)
+            if is_passable_foot_edge(self.graph, state.current_node, nb)
+        ]
         has_trail_ahead = any(
             bool((self.graph.get_edge_data(state.current_node, nb) or {}).get("on_path", False))
             for nb in neighbors
@@ -565,7 +568,10 @@ class LPBLostPersonSimulator(AbstractLostPersonSimulator):
         ):
             return None
 
-        neighbors = list(self.graph.successors(state.current_node))
+        neighbors = [
+            nb for nb in self.graph.successors(state.current_node)
+            if is_passable_foot_edge(self.graph, state.current_node, nb)
+        ]
         if not neighbors:
             return None
 

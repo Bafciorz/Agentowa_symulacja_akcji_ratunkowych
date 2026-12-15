@@ -15,12 +15,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Optional, Union
+from typing import Dict, Optional, Tuple, Union
 
 import networkx as nx
 import numpy as np
 
+from src.routing.rescuee.lpb_simulator import LPBLostPersonSimulator
 from src.routing.rescuee.rescuee_state import InjurySeverity, LostPersonCategory, RescueeState
+from src.routing.routing_interface import AbstractRoutingService
 from src.routing.terrain_geometry import get_node_xy
 from src.routing.weather_conditions import WeatherConditions
 
@@ -36,15 +38,35 @@ class SearchConfig:
     flashlight_pod_bonus: float = 0.15
     visibility_threshold_m: float = 50.0
     base_pod: float = 0.85
+    poa_num_samples: int = 48
+    poa_seed_offset: int = 10007
+    max_search_steps: int = 500
 
 
 class SearchManager:
     """
     Sensor detekcji zaginionego na siatce terenu: oblicza dystans, promień wykrycia i efektywne `POD`.
+    Zarządza także lekką pamięcią podręczną instancji `LPBLostPersonSimulator` dla współdzielonego grafu.
     """
 
     def __init__(self, config: Optional[SearchConfig] = None):
         self.config = config or SearchConfig()
+        self._lpb_simulator_cache: Dict[Tuple[int, int], LPBLostPersonSimulator] = {}
+
+    def get_or_create_lpb_simulator(
+        self,
+        routing_service: AbstractRoutingService,
+    ) -> Optional[LPBLostPersonSimulator]:
+        """Zwraca zcache'owaną instancję `LPBLostPersonSimulator` dla pary `(graph, routing_service)`."""
+        graph = getattr(routing_service, "graph", None)
+        if graph is None:
+            return None
+        cache_key = (id(graph), id(routing_service))
+        sim = self._lpb_simulator_cache.get(cache_key)
+        if sim is None:
+            sim = LPBLostPersonSimulator(graph_or_path=graph, routing_service=routing_service)
+            self._lpb_simulator_cache[cache_key] = sim
+        return sim
 
     def get_detection_radius_m(self, weather: Optional[WeatherConditions] = None) -> float:
         """Zwraca bazowy promień wykrycia w metrach zależny od widoczności (250 m dzień / 100 m mgła)."""

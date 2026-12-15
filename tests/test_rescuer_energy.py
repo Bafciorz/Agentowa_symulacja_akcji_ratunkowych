@@ -78,8 +78,15 @@ def test_pandolf_and_santee_downhill_metabolic_physics():
     # strome zejście (-20%) rośnie z powodu hamowania ekscentrycznego (Santee et al., 2001)!
     assert e_up > e_flat > e_down_10 > 0.0
     assert e_down_20 > e_down_10
+    assert e_down_20 < e_up
     # Ciągłość C0 na (-2%, 0%): -1% leży między -10% a płaskim bez skoku nieciągłości
     assert e_down_10 < e_down_1 < e_flat
+
+    # Bardzo strome zejście w wiatrołomach (-26.9%, eta=2.2, v=0.27 m/s) nie wybucha kwadratowo (Looney 2019)
+    e_steep_down = model.calculate_walking_energy_kj(EdgeGeometry(1024.0, 1060.3, -275.0, False, 2.2), 63.8, load)
+    e_steep_up = model.calculate_walking_energy_kj(EdgeGeometry(1024.0, 1060.3, +275.0, False, 2.2), 88.3, load)
+    assert e_steep_down < e_steep_up
+    assert (e_steep_down * 1000.0) / (63.8 * 60.0) < 450.0  # fizyczna moc < 450 W (wcześniej błędne 1115 W!)
 
     # Śnieg podnosi koszt marszu
     snow = WeatherConditions(snow_cm=30.0)
@@ -193,3 +200,61 @@ def test_simpy_rescuer_energy_consumption_fatigue_and_group_sync():
     assert inc_crit.is_resolved is True
     # Po zakończeniu akcji i powrocie do bazy zużyta została niezerowa energia z marszu i RKO
     assert r1.energy_tracker.current_energy_kj(25.0) < 8370.0
+
+
+def test_mission_energy_estimator_park_and_hike_and_base_garage_quad_eligibility():
+    """
+    Regresja M1:
+    1. `estimate_full_mission_kj` z `is_quad_mounted=True` uwzględnia dwuetapowy `Park & Hike`
+       (`Schronisko_Turbacz -> Kudlon [ATV] -> Dolina_Kamienicy_Wiatrolomy [pieszo]`), dając wyraźnie
+       niższy szacowany koszt energetyczny niż wariant 100% pieszy.
+    2. `DispatchEligibilityEvaluator` uwzględnia wolnego quada w garażu bazy przy ocenie budżetu energii.
+    """
+    from src.core import DispatchEligibilityEvaluator, RescueBase
+
+    routing = GorceTrailRoutingService()
+    estimator = MissionEnergyEstimator()
+
+    e_foot_only = estimator.estimate_full_mission_kj(
+        start_node="Schronisko_Turbacz",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        home_base_node="Schronisko_Turbacz",
+        routing_service=routing,
+        rescue_duration_min=15.0,
+        foot_speed_factor=1.0,
+        outbound_load_kg=13.6,
+        is_quad_mounted=False,
+    )
+    e_park_and_hike = estimator.estimate_full_mission_kj(
+        start_node="Schronisko_Turbacz",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        home_base_node="Schronisko_Turbacz",
+        routing_service=routing,
+        rescue_duration_min=15.0,
+        foot_speed_factor=1.0,
+        outbound_load_kg=13.6,
+        is_quad_mounted=True,
+        quad_speed_factor=2.6,
+    )
+    # Zysk z odcinka ATV Turbacz <-> Kudłoń przekracza 2000 kJ (ok. 23% całej misji z ciężkim wiatrołomem)
+    assert e_park_and_hike < e_foot_only * 0.85
+    assert (e_foot_only - e_park_and_hike) > 2000.0
+
+    # Porównanie tej samej pary w bazie IDLE: z wolnym quadem w garażu vs bez quada
+    env = simpy.Environment()
+    base_with_quad = RescueBase("B_Q", "Turbacz Quad", 49.5428, 20.1116, node_id="Schronisko_Turbacz", professionals=2, quads=1)
+    base_no_quad = RescueBase("B_F", "Turbacz Foot", 49.5428, 20.1116, node_id="Schronisko_Turbacz", professionals=2, quads=0)
+    base_with_quad.reset_runtime_resources(env)
+    base_no_quad.reset_runtime_resources(env)
+
+    q1 = Rescuer(env, "Q1", routing_service=routing, base=base_with_quad, quad_speed_factor=2.6)
+    q2 = Rescuer(env, "Q2", routing_service=routing, base=base_with_quad, quad_speed_factor=2.6)
+    f1 = Rescuer(env, "F1", routing_service=routing, base=base_no_quad)
+    f2 = Rescuer(env, "F2", routing_service=routing, base=base_no_quad)
+
+    inc = Incident("W_PH", target_node="Dolina_Kamienicy_Wiatrolomy", priority=Priority.LOW, incident_type="MINOR_INJURY", rescue_duration=15.0)
+    evaluator = DispatchEligibilityEvaluator()
+    v_quad = evaluator.evaluate_candidate_unit([q1, q2], 25.0, inc, [q1, q2, f1, f2], routing, now_min=0.0)
+    v_foot = evaluator.evaluate_candidate_unit([f1, f2], 60.0, inc, [q1, q2, f1, f2], routing, now_min=0.0)
+    assert v_quad.estimated_energy_kj < v_foot.estimated_energy_kj * 0.85
+    assert (v_foot.estimated_energy_kj - v_quad.estimated_energy_kj) > 2000.0

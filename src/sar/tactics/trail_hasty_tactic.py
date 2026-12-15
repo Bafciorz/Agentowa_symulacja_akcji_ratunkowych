@@ -53,7 +53,9 @@ class TrailHastySearchTactic(AbstractSearchTactic):
         return False
 
     def _is_trail_edge(self, graph: nx.DiGraph, u: NodeId, v: NodeId) -> bool:
-        """Sprawdza, czy krawędź należy do cech liniowych sprawdzanych w SPD (szlak / droga leśna / most)."""
+        """Sprawdza, czy krawędź należy do przechodnich cech liniowych sprawdzanych w SPD (szlak / droga / most)."""
+        if not self._is_passable_edge(graph, u, v):
+            return False
         edge_data = graph[u][v]
         if edge_data.get("on_path", False) or edge_data.get("quad_accessible", False):
             return True

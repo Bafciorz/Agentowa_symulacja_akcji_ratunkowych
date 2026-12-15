@@ -282,10 +282,27 @@ class Rescuer:
             carrying_empty_stretcher = self._carrying_stretcher
 
         if self._active_evacuation_plan is not None and self._active_evacuation_plan.requires_evacuation:
+            # Gdy ewakuację prowadzi połączony zespół z kilku PatrolGroup (np. 2+2 do noszy),
+            # wszystkie podgrupy idą równym tempem najwolniejszego ratownika na miejscu akcji.
+            evac_base_foot = base_foot
+            inc = self.current_incident
+            if inc is not None and self.dispatcher is not None and len(inc._rescuer_arrival_map) > 1:
+                now_min = float(self.env.now)
+                co_speeds = []
+                for other in self.dispatcher.rescuers:
+                    if other.agent_id in inc._rescuer_arrival_map and other.current_incident is inc:
+                        o_fat = (
+                            other.energy_tracker.speed_fatigue_modifier(now_min)
+                            if other.energy_tracker is not None
+                            else 1.0
+                        )
+                        co_speeds.append(max(0.05, float(other.foot_speed_factor) * o_fat))
+                if co_speeds:
+                    evac_base_foot = min(evac_base_foot, min(co_speeds))
             return self.evacuation_policy.edge_evacuation_speed_factor(
                 u=u,
                 v=v,
-                base_team_speed_factor=base_foot,
+                base_team_speed_factor=evac_base_foot,
                 plan=self._active_evacuation_plan,
                 routing_service=self.routing_service,
             )
@@ -706,6 +723,15 @@ class Rescuer:
             return True
 
         controller = self.active_quad_controller
+        if (
+            allow_quad
+            and not self.disable_quads
+            and controller is not None
+            and controller.parked_at_node is not None
+            and controller.parked_at_node == self.current_node
+        ):
+            controller.remount_quad(self.current_node)
+
         if allow_quad and not self.disable_quads and self.is_using_quad:
             if self.routing_service.is_quad_accessible(self.current_node, destination):
                 return (yield from self._walk_path_segment(destination, is_quad_leg=True))
@@ -868,8 +894,10 @@ class Rescuer:
                             self._checkout_base_equipment(self.current_incident)
                         continue
 
-            # 4. RETURNING: Powrót do macierzystej bazy (z odbiorem zaparkowanego quada)
-            if self.current_node != self.base_node or self._mid_edge is not None:
+            # 4. RETURNING: Powrót do macierzystej bazy (z obowiązkowym odbiorem zaparkowanego quada)
+            qc_ret = self.active_quad_controller
+            has_parked_quad = bool(qc_ret is not None and qc_ret.parked_at_node is not None)
+            if self.current_node != self.base_node or self._mid_edge is not None or has_parked_quad:
                 reached_base = yield from self._execute_return_phase()
                 if not reached_base:
                     if self.current_node == self.base_node and self._mid_edge is None:
@@ -1055,11 +1083,15 @@ class Rescuer:
 
         context: SearchOperationContext = incident.search_context
         elapsed_since_report = max(0.0, float(self.env.now) - float(incident.created_at))
+        cached_lpb_sim = self.search_manager.get_or_create_lpb_simulator(self.routing_service)
         lost_person = context.ensure_initialized(
             env=self.env,
             elapsed_since_report_min=elapsed_since_report,
             routing_service=self.routing_service,
+            lpb_simulator=cached_lpb_sim,
             weather=weather,
+            poa_num_samples=self.search_manager.config.poa_num_samples,
+            poa_seed_offset=self.search_manager.config.poa_seed_offset,
         )
         incident.lost_person = lost_person
 
@@ -1146,7 +1178,7 @@ class Rescuer:
         pod_mult_base = group.search_pod_multiplier if group is not None else 1.0
         rescuee_state = context.target_rescuee_state
         step_index = 0
-        max_search_steps = 500
+        max_search_steps = max(1, int(self.search_manager.config.max_search_steps))
 
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Rozpoczyna przeszukiwanie {incident.incident_id} "
@@ -1186,7 +1218,20 @@ class Rescuer:
         while step_index < max_search_steps and not (
             context.found_event is not None and context.found_event.triggered
         ):
-            # 1. Kontrola bezpiecznej rezerwy energetycznej na powrót do bazy (*shift handover*)
+            # 1. Wybór kolejnego węzła przez aktywną taktykę w potoku
+            next_node = pipeline.choose_next_node(
+                group_id=group_id,
+                current_node=self.current_node,
+                context=context,
+                routing_service=self.routing_service,
+                rng=search_rng,
+            )
+            if next_node is None:
+                break
+
+            # 2. Kontrola bezpiecznej rezerwy energetycznej na powrót do bazy (*shift handover*)
+            #    Uwzględnia, czy `next_node` zbliża patrol do bazy (krok powrotny jest energetycznie bezkosztowy)
+            #    oraz gwarantuje min. 1 krok postępu świeżemu patrolowi w odległym LKP (brak pętli ping-pong).
             if group is not None:
                 can_continue = group.all_members_can_return_safely(
                     now_min=float(self.env.now),
@@ -1214,6 +1259,58 @@ class Rescuer:
                 can_continue = self.energy_tracker.can_afford_kj(float(self.env.now), ret_kj)
 
             if not can_continue:
+                # Jeśli proponowany krok leży na trasie powrotnej (nie zwiększa łącznego kosztu powrotu)
+                # lub świeży patrol dopiero dotarł do bardzo odległego LKP (step_index == 0, E > 20%),
+                # wykonujemy krok zamiast natychmiastowego aborcji z zerowym postępem.
+                qc_chk = self.active_quad_controller
+                foot_spd_chk = max(
+                    0.1,
+                    self.foot_speed_factor * self.energy_tracker.speed_fatigue_modifier(float(self.env.now)),
+                )
+                ret_from_curr = self.energy_estimator.estimate_return_to_base_kj(
+                    current_node=self.current_node,
+                    home_base_node=self.base_node,
+                    routing_service=self.routing_service,
+                    foot_speed_factor=foot_spd_chk,
+                    total_load_kg=self._current_total_load_kg(),
+                    parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
+                    is_currently_mounted=self.is_using_quad,
+                    quad_speed_factor=float(self.quad_speed_factor),
+                    weather=weather,
+                )
+                ret_from_next = self.energy_estimator.estimate_return_to_base_kj(
+                    current_node=next_node,
+                    home_base_node=self.base_node,
+                    routing_service=self.routing_service,
+                    foot_speed_factor=foot_spd_chk,
+                    total_load_kg=self._current_total_load_kg(),
+                    parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
+                    is_currently_mounted=self.is_using_quad,
+                    quad_speed_factor=float(self.quad_speed_factor),
+                    weather=weather,
+                )
+                step_t_est = self.routing_service.get_edge_travel_time(
+                    self.current_node, next_node, speed_factor=foot_spd_chk, weather=weather, is_quad=False
+                )
+                step_kj_est = self.energy_estimator.calculate_edge_traversal_kj(
+                    self.current_node,
+                    next_node,
+                    step_t_est,
+                    self.routing_service,
+                    total_load_kg=self._current_total_load_kg(),
+                    is_quad_mounted=False,
+                    weather=weather,
+                )
+                step_is_homeward = (step_kj_est + ret_from_next) <= (ret_from_curr * 1.05 + 1.0)
+                members_to_check = group.members if group is not None else [self]
+                fresh_first_step = step_index == 0 and all(
+                    m.energy_tracker is None or m.energy_tracker.energy_ratio(float(self.env.now)) > 0.20
+                    for m in members_to_check
+                )
+                if step_is_homeward or fresh_first_step:
+                    can_continue = True
+
+            if not can_continue:
                 if coordinator is not None:
                     coordinator.publish_step(
                         PatrolStep(
@@ -1237,17 +1334,6 @@ class Rescuer:
                         )
                         self.dispatcher.request_search_shift_handover(incident, solo_wrapper)
                 return False
-
-            # 2. Wybór kolejnego węzła przez aktywną taktykę w potoku
-            next_node = pipeline.choose_next_node(
-                group_id=group_id,
-                current_node=self.current_node,
-                context=context,
-                routing_service=self.routing_service,
-                rng=search_rng,
-            )
-            if next_node is None:
-                break
 
             context.try_claim_target(group_id, next_node)
 
@@ -1450,9 +1536,7 @@ class Rescuer:
         finally:
             self._active_evacuation_plan = None
 
-        incident.is_evacuated = True
-        if incident.evacuation_completed_time is None:
-            incident.evacuation_completed_time = self.env.now
+        incident.register_evacuation_arrival(self.agent_id, float(self.env.now))
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Zakończył ewakuację {incident.incident_id} "
             f"w węźle {self.current_node}."
@@ -1464,11 +1548,12 @@ class Rescuer:
         Realizuje fazę powrotu `RescuerState.RETURNING` do macierzystej stacji `base_node`
         (wraz z wcześniejszym dojściem pieszo i odbiorem ewentualnego zaparkowanego quada z `parked_at_node`).
         """
-        if self.current_node == self.base_node and self._mid_edge is None:
+        controller = self.active_quad_controller
+        has_parked_quad = bool(controller is not None and controller.parked_at_node is not None)
+        if self.current_node == self.base_node and self._mid_edge is None and not has_parked_quad:
             return True
 
         self.state = RescuerState.RETURNING
-        controller = self.active_quad_controller
 
         if controller is not None and controller.parked_at_node is not None:
             parked_node = controller.parked_at_node

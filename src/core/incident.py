@@ -1,5 +1,5 @@
 import enum
-from typing import Any, Union, List, Dict, Optional
+from typing import Any, Union, List, Dict, Optional, Set
 import simpy
 from dataclasses import dataclass, field
 
@@ -40,6 +40,11 @@ class Incident:
 
     arrival_events: List[simpy.Event] = field(default_factory=list)
     _rescuer_arrival_map: Dict[str, simpy.Event] = field(default_factory=dict)
+    _evacuated_rescuers: Set[str] = field(default_factory=set)
+    medical_required_rescuers: int = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.medical_required_rescuers = int(self.required_rescuers)
 
     @property
     def response_time(self) -> Optional[float]:
@@ -117,6 +122,21 @@ class Incident:
         event = self.ensure_equipment_ready_event(env, already_satisfied=False)
         if not event.triggered:
             event.succeed()
+
+    def register_evacuation_arrival(self, rescuer_id: str, now_min: float) -> bool:
+        """
+        Rejestruje dotarcie ratownika ewakuacyjnego do punktu przekazania PRM.
+        Ustawia `is_evacuated = True` i `evacuation_completed_time` dopiero wtedy,
+        gdy wszyscy ratownicy uczestniczący w fazie `ON_SCENE` ukończą ewakuację.
+        """
+        self._evacuated_rescuers.add(rescuer_id)
+        expected = set(self._rescuer_arrival_map.keys()) or {rescuer_id}
+        if expected.issubset(self._evacuated_rescuers):
+            self.is_evacuated = True
+            if self.evacuation_completed_time is None:
+                self.evacuation_completed_time = float(now_min)
+            return True
+        return False
 
     def release_preempted_rescuer(self, rescuer_id: str) -> None:
         """

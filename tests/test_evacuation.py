@@ -165,3 +165,58 @@ def test_simpy_foreign_handoff_base_keeps_stretcher_until_home_return():
     assert r1.current_node == "Schronisko_Turbacz"
     assert base_turbacz.available_stretchers == 1
     assert base_knurowska.available_stretchers == 1
+
+
+def test_simpy_multi_group_stretcher_evacuation_syncs_speed_and_completion():
+    """
+    Regresja M2: dwie oddzielne dwójki (`2 + 2`) z różnych baz o różnym tempie (1.5x vs 1.0x)
+    niosą wspólne nosze w fazie `EVACUATING` z równym tempem najwolniejszego członka (`1.0 * 0.47`)
+    i kończą ewakuację w tym samym punkcie czasu, a `is_evacuated` zapala się po dotarciu wszystkich 4 osób.
+    """
+    from src.routing import MockRoutingService
+
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+
+    base_a = RescueBase("B_A", "Baza A", 49.54, 20.11, node_id=0, professionals=2, stretchers=1, has_ambulance_access=True)
+    base_b = RescueBase("B_B", "Baza B", 49.55, 20.12, node_id=4, professionals=2, stretchers=1, has_ambulance_access=False)
+    base_a.reset_runtime_resources(env)
+    base_b.reset_runtime_resources(env)
+
+    # Baza A: szybka para (1.5x); Baza B: wolniejsza para (1.0x)
+    a1 = Rescuer(env, "A1", routing_service=routing, base=base_a, speed_factor=1.5)
+    a2 = Rescuer(env, "A2", routing_service=routing, base=base_a, speed_factor=1.5)
+    b1 = Rescuer(env, "B1", routing_service=routing, base=base_b, speed_factor=1.0)
+    b2 = Rescuer(env, "B2", routing_service=routing, base=base_b, speed_factor=1.0)
+
+    disp = Dispatcher(
+        env,
+        [a1, a2, b1, b2],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_standard(min_patrol_size=2, stretcher_team_size=4, disable_quads=True),
+    )
+
+    inc = Incident("W_4OS", target_node=2, priority=Priority.HIGH, incident_type="MAJOR_TRAUMA", rescue_duration=5.0)
+    disp.handle_incident(inc)
+
+    # Osobne PatrolGroup z obu baz (2 + 2)
+    assert set(inc.assigned_rescuers) == {"A1", "A2", "B1", "B2"}
+    assert a1.patrol_group is not b1.patrol_group
+
+    # Przechodzimy krok po kroku do momentu is_evacuated == True
+    while not inc.is_evacuated and env.now < 200.0:
+        env.step()
+
+    assert inc.is_evacuated is True
+    assert inc._evacuated_rescuers == {"A1", "A2", "B1", "B2"}
+    # Wszystkie 4 osoby dotarły dokładnie do węzła PRM (node 0) z tempem najwolniejszego (1.0 * 0.47):
+    # 2 krawędzie * 2.0 min / 0.47 = 8.5106 min po zakończeniu ON_SCENE
+    expected_evac_dur = (2 * 2.0) / 0.47
+    assert (inc.evacuation_completed_time - inc.resolved_time) == pytest.approx(expected_evac_dur, rel=1e-2)
+    assert all(r.current_node == 0 for r in (a1, a2, b1, b2))
+
+    # Po przekazaniu pacjenta obie pary wracają bezpiecznie do własnych baz i oddają nosze
+    env.run(until=200.0)
+    assert all(r.state == RescuerState.IDLE for r in (a1, a2, b1, b2))
+    assert base_a.available_stretchers == 1
+    assert base_b.available_stretchers == 1

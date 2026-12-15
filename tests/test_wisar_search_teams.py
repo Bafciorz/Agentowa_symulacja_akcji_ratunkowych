@@ -312,3 +312,104 @@ def test_simpy_search_shift_handover_on_low_energy_preserves_blackboard():
     assert lp_far.is_found is True
     assert "Hala_Dluga" in ctx.visited_nodes
     assert all(r.state == RescuerState.IDLE for r in (a1, a2, b1, b2))
+
+
+def test_search_tactics_and_lpb_never_enter_impassable_river_or_water_body():
+    """
+    Regresja H2: żadna z 4 taktyk WiSAR ani symulator LPB nie może wejść na krawędź
+    `edge_type in ('river', 'water_body')` ani węzeł `water_type in ('river', 'water_body')`,
+    natomiast przechodnie potoki (`stream`) i mosty (`bridge`) pozostają dostępne.
+    """
+    from src.routing.rescuer.terrain_routing import TerrainRoutingService
+    from src.sar.tactics import (
+        BayesianPOASearchTactic,
+        DrainageSearchTactic,
+        SectorSweepTactic,
+        TrailHastySearchTactic,
+    )
+
+    G = nx.DiGraph()
+    G.add_node("LKP", x_metric=0.0, y_metric=0.0, z=900.0, on_path=True, water_type="")
+    G.add_node("RIVER_DEEP", x_metric=50.0, y_metric=0.0, z=850.0, on_path=False, is_stream=True, near_water=True, water_type="river")
+    G.add_node("LAKE", x_metric=0.0, y_metric=50.0, z=860.0, on_path=False, near_water=True, water_type="water_body")
+    G.add_node("SAFE_STREAM", x_metric=-50.0, y_metric=0.0, z=880.0, on_path=False, is_stream=True, near_water=True, water_type="stream")
+    G.add_node("BRIDGE_END", x_metric=0.0, y_metric=-50.0, z=895.0, on_path=True, water_type="")
+
+    # Krawędzie nieprzekraczalne (rzeka i jezioro) vs przechodnie (potok i most)
+    for dst, etype, on_path in [
+        ("RIVER_DEEP", "river", False),
+        ("LAKE", "water_body", False),
+        ("SAFE_STREAM", "stream", False),
+        ("BRIDGE_END", "bridge", True),
+    ]:
+        G.add_edge("LKP", dst, distance_2d=50.0, elevation_change=-10.0, on_path=on_path, edge_type=etype, is_stream=(etype == "stream"))
+        G.add_edge(dst, "LKP", distance_2d=50.0, elevation_change=10.0, on_path=on_path, edge_type=etype, is_stream=(etype == "stream"))
+
+    routing = TerrainRoutingService(G)
+    spec = LostPersonSpec(category=LostPersonCategory.HIKER, report_delay_min=15.0, lpb_seed=7)
+    ctx = SearchOperationContext(
+        lkp_node="LKP",
+        spec=spec,
+        poa_model=BayesianPOAModel({"RIVER_DEEP": 0.6, "LAKE": 0.3, "SAFE_STREAM": 0.1}),
+        is_lpb_resolved=True,
+    )
+
+    for tactic in (
+        DrainageSearchTactic(max_radius_m=500.0),
+        SectorSweepTactic(ring_radii_m=(200.0,)),
+        TrailHastySearchTactic(max_radius_m=500.0, valley_containment=True),
+        BayesianPOASearchTactic(emphasize_water_barriers=True),
+    ):
+        nxt = tactic.choose_next_node("P1", "LKP", ctx, routing, rng=np.random.default_rng(1))
+        assert nxt not in ("RIVER_DEEP", "LAKE"), f"{tactic.name} wszedł na nieprzekraczalną wodę: {nxt}"
+        assert nxt in ("SAFE_STREAM", "BRIDGE_END")
+
+    # LPB również nigdy nie kończy ani nie przechodzi przez RIVER_DEEP / LAKE
+    lpb = LPBLostPersonSimulator(graph_or_path=G, routing_service=routing)
+    rng = np.random.default_rng(99)
+    for _ in range(30):
+        st = lpb.predict_final_location("LKP", time_until_patrol_min=30.0, category=LostPersonCategory.HIKER, rng=rng)
+        assert "RIVER_DEEP" not in st.path_history
+        assert "LAKE" not in st.path_history
+
+
+def test_search_manager_reuses_lpb_simulator_and_respects_configurable_poa_samples():
+    """
+    Regresja M3: `SearchManager.get_or_create_lpb_simulator` reużywa tej samej instancji symulatora LPB
+    dla współdzielonego `(graph, routing_service)`, a `SearchConfig.poa_num_samples` kontroluje liczbę
+    próbek Monte Carlo w `SearchOperationContext.ensure_initialized`.
+    """
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+    cfg = SearchConfig(poa_num_samples=6, max_search_steps=25)
+    mgr = SearchManager(config=cfg)
+
+    sim_1 = mgr.get_or_create_lpb_simulator(routing)
+    sim_2 = mgr.get_or_create_lpb_simulator(routing)
+    assert sim_1 is not None and sim_1 is sim_2
+
+    call_count = 0
+    orig_predict = sim_1.predict_final_location
+
+    def _counting_predict(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_predict(*args, **kwargs)
+
+    sim_1.predict_final_location = _counting_predict
+    ctx = SearchOperationContext(
+        lkp_node="Schronisko_Turbacz",
+        spec=LostPersonSpec(category=LostPersonCategory.HIKER, report_delay_min=15.0, lpb_seed=5),
+    )
+    ctx.ensure_initialized(
+        env=env,
+        elapsed_since_report_min=10.0,
+        routing_service=routing,
+        lpb_simulator=sim_1,
+        poa_num_samples=cfg.poa_num_samples,
+        poa_seed_offset=cfg.poa_seed_offset,
+    )
+    # 1 przebieg pozycji zaginionego + dokładnie 6 próbek Monte Carlo mapy POA = 7 wywołań
+    assert call_count == 1 + cfg.poa_num_samples
+    assert ctx.poa_model is not None
+    assert sum(ctx.poa_model._poa_map.values()) == pytest.approx(1.0, abs=1e-6)

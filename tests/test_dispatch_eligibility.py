@@ -16,6 +16,7 @@ from src.core import (
     DispatchEligibilityEvaluator,
     Dispatcher,
     EquipmentItem,
+    GOPREquipmentRequirementPolicy,
     Incident,
     MissionRole,
     PatrolPolicy,
@@ -220,3 +221,70 @@ def test_incident_release_preempted_rescuer_trims_extra_arrival_slots():
     assert len(inc.assigned_rescuers) == 2
     assert len(inc.arrival_events) == 2
     assert all(not ev.triggered for ev in inc.arrival_events)
+
+
+def test_group_mode_minor_injury_and_critical_cardiac_do_not_falsely_require_stretcher():
+    """
+    Regresja H1: podniesienie `required_rescuers` z 1 do 2 przez zasadę BHP dwójki (`gopr_pairs`)
+    nie może wymuszać pobrania noszy alpejskich ani dla `MINOR_INJURY`, ani dla `CRITICAL_CARDIAC`.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+    base_low = RescueBase("B_LOW", "Baza Low", 49.54, 20.11, node_id=0, professionals=2, stretchers=1, aed_units=0)
+    base_crit = RescueBase("B_CRIT", "Baza Crit", 49.55, 20.12, node_id=3, professionals=2, stretchers=0, aed_units=1)
+    base_low.reset_runtime_resources(env)
+    base_crit.reset_runtime_resources(env)
+
+    r1 = Rescuer(env, "L1", routing_service=routing, base=base_low)
+    r2 = Rescuer(env, "L2", routing_service=routing, base=base_low)
+    c1 = Rescuer(env, "C1", routing_service=routing, base=base_crit)
+    c2 = Rescuer(env, "C2", routing_service=routing, base=base_crit)
+
+    disp = Dispatcher(env, [r1, r2, c1, c2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+
+    inc_minor = Incident("W_LOW_BHP", target_node=1, priority=Priority.LOW, required_rescuers=1, incident_type="MINOR_INJURY", rescue_duration=5.0)
+    inc_crit = Incident("W_CRIT_BHP", target_node=4, priority=Priority.CRITICAL, required_rescuers=1, incident_type="CRITICAL_CARDIAC", rescue_duration=5.0)
+
+    disp.handle_incident(inc_minor)
+    disp.handle_incident(inc_crit)
+
+    assert inc_minor.required_rescuers == 2
+    assert inc_crit.required_rescuers == 2
+    policy = GOPREquipmentRequirementPolicy()
+    assert policy.required_equipment(inc_minor) == set()
+    assert policy.required_equipment(inc_crit) == {EquipmentItem.AED}
+
+    env.run(until=1.0)
+    assert base_low.available_stretchers == 1
+    assert not r1.has_stretcher and not r2.has_stretcher
+    assert base_crit.available_aed == 0
+    assert set(inc_crit.assigned_rescuers) == {"C1", "C2"}
+
+    env.run(until=40.0)
+    assert inc_minor.is_resolved is True
+    assert inc_crit.is_resolved is True
+    assert base_crit.available_aed == 1
+
+
+def test_exhausted_rescuer_in_base_does_not_poison_rested_colleagues():
+    """
+    Regresja zatruwania klastra bazy: obecność 1 wyczerpanego ratownika (< 30% glikogenu) w bazie
+    nie może blokować wyjazdu wypoczętej dwójki (`100%`) stojącej w tej samej stacji.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+    base = RescueBase("B0", "Baza 0", 49.54, 20.11, node_id=0, professionals=3)
+    base.reset_runtime_resources(env)
+
+    tired = Rescuer(env, "TIRED_1", routing_service=routing, base=base, energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.05))
+    fresh1 = Rescuer(env, "FRESH_1", routing_service=routing, base=base)
+    fresh2 = Rescuer(env, "FRESH_2", routing_service=routing, base=base)
+
+    disp = Dispatcher(env, [tired, fresh1, fresh2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+    inc = Incident("W_NO_POISON", target_node=3, priority=Priority.LOW, incident_type="MINOR_INJURY", rescue_duration=5.0)
+    disp.handle_incident(inc)
+
+    assert set(inc.assigned_rescuers) == {"FRESH_1", "FRESH_2"}
+    assert tired.state == RescuerState.IDLE
+    env.run(until=40.0)
+    assert inc.is_resolved is True

@@ -93,6 +93,8 @@ class SectorSweepTactic(AbstractSearchTactic):
             for nb in graph.successors(node):
                 if nb in seen:
                     continue
+                if not self._is_passable_edge(graph, node, nb):
+                    continue
                 if not self._is_within_radius(graph, context.lkp_node, nb, max(radius_m, self.ring_radii_m[-1])):
                     continue
 
@@ -131,6 +133,8 @@ class SectorSweepTactic(AbstractSearchTactic):
         for ring_r in self.ring_radii_m:
             scored: List[Tuple[float, NodeId]] = []
             for nb in graph.successors(current_node):
+                if not self._is_passable_edge(graph, current_node, nb):
+                    continue
                 if nb in context.visited_nodes or self._is_claimed_by_other(group_id, nb, context):
                     continue
                 if not self._is_within_radius(graph, context.lkp_node, nb, ring_r):

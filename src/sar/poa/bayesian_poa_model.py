@@ -17,6 +17,7 @@ import numpy as np
 
 from src.routing.rescuee.lpb_simulator import AbstractLostPersonSimulator
 from src.routing.rescuee.rescuee_state import LostPersonCategory
+from src.routing.terrain_geometry import is_passable_foot_edge
 from src.routing.weather_conditions import WeatherConditions
 from src.sar.poa.poa_interface import AbstractPOAModel
 
@@ -83,7 +84,9 @@ class BayesianPOAModel(AbstractPOAModel):
                 end_node = lkp_node
 
             weights[end_node] = weights.get(end_node, 0.0) + 1.0
-            neighbors = list(graph.successors(end_node))
+            neighbors = [
+                nb for nb in graph.successors(end_node) if is_passable_foot_edge(graph, end_node, nb)
+            ]
             if neighbors:
                 share = 0.15 / len(neighbors)
                 for nb in neighbors:
