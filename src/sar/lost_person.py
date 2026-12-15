@@ -178,9 +178,17 @@ class LostPerson:
         """
         Jednorazowe wyznaczenie końcowego położenia i stanu osoby (*One-Shot LPB*) na moment dotarcia
         patrolu (`time_until_patrol_min`) poprzez `AbstractLostPersonSimulator.predict_final_location`.
+        Zachowuje początkową ciężkość urazu `self.state.injury` (dla `SEVERE` osoba pozostaje unieruchomiona w LKP).
         """
         if self.lpb_simulator is None:
             return None
+
+        initial_injury = self.state.injury
+        if initial_injury == InjurySeverity.SEVERE:
+            self.state.is_mobile = False
+            self.state.behavior_state = RescueeBehaviorState.IMMOBILIZED
+            return self.state
+
         delay = self.lost_delay_min if time_until_patrol_min is None else float(time_until_patrol_min)
         result_state = self.lpb_simulator.predict_final_location(
             starting_node=self.lkp_node,
@@ -192,6 +200,14 @@ class LostPerson:
             rng=rng,
         )
         if result_state is not None:
+            severity_order = {
+                InjurySeverity.NONE: 0,
+                InjurySeverity.MINOR: 1,
+                InjurySeverity.MODERATE: 2,
+                InjurySeverity.SEVERE: 3,
+            }
+            if severity_order.get(initial_injury, 0) > severity_order.get(result_state.injury, 0):
+                result_state.injury = initial_injury
             self.state = result_state
         return result_state
 

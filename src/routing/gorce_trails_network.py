@@ -196,6 +196,7 @@ def build_gorce_trails_graph() -> nx.DiGraph:
             trail_name=edge["trail_name"],
             color=edge["color"],
             on_path=edge["on_path"],
+            quad_accessible=bool(edge["on_path"]),
             eta_roughness=edge.get("eta", 1.0),
             steep_slope_factor=edge.get("steep_factor", 1.0),
             distance_2d=dist_2d,
@@ -209,6 +210,7 @@ def build_gorce_trails_graph() -> nx.DiGraph:
             trail_name=edge["trail_name"],
             color=edge["color"],
             on_path=edge["on_path"],
+            quad_accessible=bool(edge["on_path"]),
             eta_roughness=edge.get("eta", 1.0),
             steep_slope_factor=edge.get("steep_factor", 1.0),
             distance_2d=dist_2d,
@@ -304,20 +306,33 @@ class GorceTrailRoutingService(AbstractRoutingService):
         destination: Union[int, str],
         speed_factor: float = 1.0,
         weather: Optional[WeatherConditions] = None,
+        is_quad: bool = False,
         **kwargs
     ) -> List[Union[int, str]]:
         """Zwraca optymalną czasowo ścieżkę (sekwencję węzłów) wg algorytmu Dijkstry."""
         if origin == destination:
             return [origin]
 
-        try:
-            path = nx.shortest_path(
+        def weight_fn(u: str, v: str, edge_data: Dict[str, Any]) -> Optional[float]:
+            if is_quad and not bool(edge_data.get("quad_accessible", edge_data.get("on_path", True))):
+                return None
+            return self._get_edge_weight(u, v, speed_factor=speed_factor, weather=weather)
+
+        if is_quad:
+            return nx.shortest_path(
                 self.graph,
                 source=origin,
                 target=destination,
-                weight=lambda u, v, _: self._get_edge_weight(u, v, speed_factor=speed_factor, weather=weather)
+                weight=weight_fn,
             )
-            return path
+
+        try:
+            return nx.shortest_path(
+                self.graph,
+                source=origin,
+                target=destination,
+                weight=weight_fn,
+            )
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return [origin, destination]
 
@@ -327,13 +342,20 @@ class GorceTrailRoutingService(AbstractRoutingService):
         destination: Union[int, str],
         speed_factor: float = 1.0,
         weather: Optional[WeatherConditions] = None,
+        is_quad: bool = False,
         **kwargs
     ) -> float:
         """Zwraca łączny czas pokonania trasy w minutach."""
         if origin == destination:
             return 0.0
 
-        path = self.get_path(origin, destination, speed_factor=speed_factor, weather=weather)
+        path = self.get_path(
+            origin,
+            destination,
+            speed_factor=speed_factor,
+            weather=weather,
+            is_quad=is_quad,
+        )
         if len(path) <= 1:
             return 0.0
 
@@ -350,7 +372,15 @@ class GorceTrailRoutingService(AbstractRoutingService):
         destination: Union[int, str],
     ) -> bool:
         """Sprawdza, czy pomiędzy `origin` a `destination` istnieje trasa przejezdna wyłącznie dla quada (`quad_accessible`)."""
-        raise NotImplementedError("Szablon metody GorceTrailRoutingService.is_quad_accessible do implementacji w Fazie 2.")
+        if origin not in self.graph or destination not in self.graph:
+            return False
+        if origin == destination:
+            return True
+        try:
+            path = self.get_path(origin, destination, is_quad=True)
+            return len(path) > 1
+        except (nx.NetworkXNoPath, nx.NodeNotFound, KeyError):
+            return False
 
     def generate_interactive_map(
         self,

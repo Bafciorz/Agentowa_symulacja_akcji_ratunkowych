@@ -10,14 +10,16 @@ Odzwierciedla rzeczywiste procedury operacyjne Grupy Podhalańskiej GOPR:
 3. Zespół transportowy / noszowy (stretcher_team_size = 4): minimum operacyjne do znoszenia
    poszkodowanego w noszach koszowych (80-120 kg) w terenie górskim.
 4. Spójność patrolu: preferowanie kompletowania grupy z jednej bazy, wspólne wyjście po
-   mobilizacji ochotnika, wspólne tempo marszu najwolniejszego członka zespołu oraz zakaz
-   rozrywania dwójki przy wywłaszczaniu Triage.
+   mobilizacji ochotnika, wspólne tempo marszu najwolniejszego członka zespołu (z uwzględnieniem
+   zmęczenia K_fatigue wg Wu & Wang 2002) oraz zakaz rozrywania dwójki przy wywłaszczaniu Triage.
 """
 
 from dataclasses import dataclass, field
+import math
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from src.core.incident import Incident, Priority
+from src.routing.rescuer.quad_route_planner import QuadRoutePlanner
 
 if TYPE_CHECKING:
     from src.core.energy.energy_interface import AbstractMissionEnergyEstimator
@@ -111,7 +113,7 @@ class PatrolPolicy:
         - minimum dwójka ratownicza (zakaz wyjść solo),
         - Szybka Trójka Poszukiwawcza (STP, 3 osoby) na akcje SEARCH,
         - 4-osobowy zespół transportowy do noszy koszowych (HIGH),
-        - wspólny wymarsz ze stacji i wspólne tempo marszu grupy (domyślnie bez quadów).
+        - wspólny wymarsz ze stacji, wspólne tempo marszu i domyślnie aktywna mobilność quadów.
         """
         return cls(
             min_patrol_size=min_patrol_size,
@@ -183,11 +185,9 @@ class PatrolGroup:
     def group_speed_factor(self) -> float:
         """
         Tempo marszu zwartej grupy dostosowane do najwolniejszego członka patrolu
-        (w Fazie 1 deleguje do `effective_group_speed_factor` ze zmęczeniem `K_fatigue`).
+        z uwzględnieniem bieżącego zmęczenia `K_fatigue` (Wu & Wang, 2002).
         """
-        if not self.members:
-            return 1.0
-        return min(float(r.foot_speed_factor) for r in self.members)
+        return self.effective_group_speed_factor(now_min=None, include_fatigue=True)
 
     @property
     def search_pod_multiplier(self) -> float:
@@ -228,10 +228,20 @@ class PatrolGroup:
         include_fatigue: bool = True,
     ) -> float:
         """
-        Oblicza wspólny mnożnik prędkości całej grupy w chwili `now_min`, biorąc minimum
-        po wszystkich członkach z uwzględnieniem ich aktualnego zmęczenia `K_fatigue` i obciążenia.
+        Oblicza wspólny pieszy mnożnik prędkości całej grupy w chwili `now_min`, biorąc minimum
+        po wszystkich członkach z uwzględnieniem ich aktualnego zmęczenia `K_fatigue` (Wu & Wang, 2002).
         """
-        raise NotImplementedError("Szablon metody effective_group_speed_factor do implementacji w Fazie 1.")
+        if not self.members:
+            return 1.0
+
+        speeds: List[float] = []
+        for member in self.members:
+            base = float(getattr(member, "foot_speed_factor", member.speed_factor))
+            if include_fatigue and getattr(member, "energy_tracker", None) is not None:
+                t_now = float(member.env.now) if now_min is None else float(now_min)
+                base *= member.energy_tracker.speed_fatigue_modifier(t_now)
+            speeds.append(max(0.05, base))
+        return min(speeds)
 
     def estimate_eta(
         self,
@@ -239,10 +249,97 @@ class PatrolGroup:
         sync_departure: bool = True,
     ) -> float:
         """
-        Autorytatywne wyznaczanie ETA [min] dla całej zwartej grupy (wspólna zbiórka w bazie,
-        wspólne tempo marszu oraz współdzielony stan quada `quad_controller`).
+        Autorytatywne wyznaczanie ETA [min] dla całej zwartej grupy z uwzględnieniem:
+        - wspólnej mobilizacji w bazie (5.0 min, jeśli w grupie jest wolny ochotnik i `sync_departure=True`),
+        - wspólnego tempa marszu z `effective_group_speed_factor`,
+        - współdzielonego stanu quada (`quad_controller` lub wolnych quadów w garażu bazy dla całej grupy)
+          wraz z wariantem Park & Hike (`QuadRoutePlanner`).
         """
-        raise NotImplementedError("Szablon metody PatrolGroup.estimate_eta do implementacji w Fazie 2/3.")
+        from src.core.rescuer import RescuerState
+
+        if not self.members:
+            return float("inf")
+
+        mob_delay = 0.0
+        if sync_departure:
+            delays = []
+            for r in self.members:
+                if r.state == RescuerState.MOBILIZING:
+                    delays.append(float(r._remaining_mobilization))
+                elif (
+                    r.is_volunteer
+                    and r.state == RescuerState.IDLE
+                    and r.current_node == r.base_node
+                    and r._mid_edge is None
+                ):
+                    delays.append(5.0)
+                else:
+                    delays.append(0.0)
+            mob_delay = max(delays, default=0.0)
+
+        first = self.members[0]
+        routing = first.routing_service
+        now_min = float(first.env.now)
+        weather = (
+            getattr(first.dispatcher, "weather", None)
+            if first.dispatcher is not None
+            else getattr(routing, "weather", None)
+        )
+        group_foot_speed = self.effective_group_speed_factor(now_min=now_min, include_fatigue=True)
+        group_quad_speed = min(
+            max(float(r.foot_speed_factor), float(r.quad_speed_factor)) for r in self.members
+        )
+        quads_disabled = any(r.disable_quads for r in self.members)
+        all_co_located = (
+            len({r.current_node for r in self.members}) == 1
+            and all(r._mid_edge is None for r in self.members)
+        )
+
+        qc = self.quad_controller
+        if all_co_located and not quads_disabled and first.current_node != destination:
+            can_use_quad = False
+            if qc is not None and qc.is_mounted:
+                can_use_quad = True
+            elif (
+                len({id(r.base) for r in self.members}) == 1
+                and first.base is not None
+                and all(
+                    r.state in (RescuerState.IDLE, RescuerState.RETURNING)
+                    and r.current_incident is None
+                    and r.current_node == r.base_node
+                    and r._mid_edge is None
+                    for r in self.members
+                )
+            ):
+                req_quads = (
+                    qc.required_quads_for_group(self.size)
+                    if qc is not None
+                    else math.ceil(max(1, self.size) / 2)
+                )
+                can_use_quad = first.base.available_quads >= req_quads
+
+            if can_use_quad:
+                planner = getattr(first, "quad_route_planner", None) or QuadRoutePlanner()
+                plan = planner.plan_route(
+                    origin=first.current_node,
+                    destination=destination,
+                    routing_service=routing,
+                    quad_speed_factor=group_quad_speed,
+                    foot_speed_factor=group_foot_speed,
+                    weather=weather,
+                )
+                if plan.use_quad:
+                    return mob_delay + float(plan.estimated_total_time_min)
+
+        speed_override = group_foot_speed if self.sync_speed else None
+        return max(
+            r.estimate_eta(
+                destination,
+                speed_override=speed_override,
+                extra_mob_delay=mob_delay,
+            )
+            for r in self.members
+        )
 
     def all_members_can_return_safely(
         self,
@@ -252,8 +349,53 @@ class PatrolGroup:
         weather: Optional["WeatherConditions"] = None,
     ) -> bool:
         """
-        Sprawdza indywidualnie dla każdego członka grupy (uwzględniając jego własną masę niesionego sprzętu),
-        czy posiada bezpieczną rezerwę energii na powrót do bazy macierzystej.
+        Sprawdza indywidualnie dla każdego członka grupy (uwzględniając jego własną masę niesionego sprzętu
+        oraz ewentualny odbiór zaparkowanego quada w `quad_controller.parked_at_node`), czy po powrocie do
+        `base_node` zachowa bezpieczną rezerwę energetyczną `min_mission_reserve_ratio` (Wu & Wang, 2002).
         """
-        raise NotImplementedError("Szablon metody all_members_can_return_safely do implementacji w Fazie 5.")
+        if not self.members:
+            return True
 
+        qc = self.quad_controller
+        parked_node = qc.parked_at_node if qc is not None else None
+        is_mounted = qc.is_mounted if qc is not None else False
+        team_size = max(1, self.size)
+
+        for member in self.members:
+            tracker = getattr(member, "energy_tracker", None)
+            if tracker is None:
+                continue
+
+            eq_policy = getattr(member, "equipment_policy", None)
+            if eq_policy is not None:
+                base_pack = eq_policy.load_spec.base_pack_kg
+                extra_load = eq_policy.compute_extra_load_per_rescuer_kg(
+                    has_aed=member.has_aed,
+                    has_empty_stretcher=member.has_stretcher,
+                    is_evacuating_stretcher=False,
+                    team_size=team_size,
+                )
+            else:
+                base_pack = 13.6
+                extra_load = 0.0
+
+            foot_speed = max(
+                0.1,
+                float(getattr(member, "foot_speed_factor", member.speed_factor))
+                * tracker.speed_fatigue_modifier(now_min),
+            )
+            ret_kj = energy_estimator.estimate_return_to_base_kj(
+                current_node=member.current_node,
+                home_base_node=member.base_node,
+                routing_service=routing_service,
+                foot_speed_factor=foot_speed,
+                total_load_kg=base_pack + extra_load,
+                parked_quad_node=parked_node,
+                is_currently_mounted=is_mounted,
+                quad_speed_factor=float(member.quad_speed_factor),
+                weather=weather,
+            )
+            if not tracker.can_afford_kj(now_min, ret_kj):
+                return False
+
+        return True

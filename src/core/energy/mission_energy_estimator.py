@@ -13,8 +13,9 @@ from src.core.energy.energy_interface import (
     RescuerActivityMode,
 )
 from src.core.energy.metabolic_model import PandolfRescuerMetabolicModel
+from src.core.evacuation.evacuation_interface import EvacuationKinematicsConfig
 from src.routing.routing_interface import AbstractRoutingService
-from src.routing.terrain_geometry import EdgeGeometry
+from src.routing.terrain_geometry import EdgeGeometry, extract_edge_geometry
 from src.routing.weather_conditions import WeatherConditions
 
 
@@ -35,8 +36,34 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         routing_service: AbstractRoutingService,
         fraction: float = 1.0,
     ) -> EdgeGeometry:
-        """Pobiera geometrię krawędzi z grafu lub wylicza zastępczą płaską geometrię dla `MockRoutingService`."""
-        raise NotImplementedError("Szablon metody _resolve_edge_geometry do implementacji w Fazie 1.")
+        """
+        Pobiera geometrię krawędzi `(u, v)` z `routing_service.graph` (skalując dystanse przez `fraction`
+        dla przerwań w połowie krawędzi) lub wylicza zastępczą płaską geometrię dla `MockRoutingService`.
+        """
+        frac = max(0.0, min(1.0, float(fraction)))
+        graph = getattr(routing_service, "graph", None)
+        if graph is not None and graph.has_edge(u, v):
+            base_geom = extract_edge_geometry(graph, u, v)
+            if frac >= 1.0 - 1e-12:
+                return base_geom
+            return EdgeGeometry(
+                dist_2d_m=max(1e-6, base_geom.dist_2d_m * frac),
+                dist_3d_m=max(1e-6, base_geom.dist_3d_m * frac),
+                delta_h_m=base_geom.delta_h_m * frac,
+                on_path=base_geom.on_path,
+                eta_roughness=base_geom.eta_roughness,
+            )
+
+        # Fallback dla serwisów testowych bez grafu (np. MockRoutingService): płaski szlak przy 1.333 m/s
+        eff_dur_sec = max(0.0, float(duration_min) * frac * 60.0)
+        dist_m = max(1e-6, self.metabolic_model.physiology.nominal_flat_speed_m_s * eff_dur_sec)
+        return EdgeGeometry(
+            dist_2d_m=dist_m,
+            dist_3d_m=dist_m,
+            delta_h_m=0.0,
+            on_path=True,
+            eta_roughness=1.0,
+        )
 
     def calculate_edge_traversal_kj(
         self,
@@ -50,7 +77,25 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         fraction: float = 1.0,
     ) -> float:
         """Wylicza koszt energetyczny [kJ] pokonania krawędzi `u -> v` (lub jej ułamka `fraction` przy Interrupt)."""
-        raise NotImplementedError("Szablon metody calculate_edge_traversal_kj do implementacji w Fazie 1.")
+        frac = max(0.0, min(1.0, float(fraction)))
+        eff_duration_min = max(0.0, float(duration_min) * frac)
+        if eff_duration_min <= 0.0:
+            return 0.0
+
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+        if is_quad_mounted:
+            return self.metabolic_model.calculate_atv_riding_energy_kj(
+                duration_min=eff_duration_min,
+                weather=active_weather,
+            )
+
+        geom = self._resolve_edge_geometry(u, v, duration_min, routing_service, fraction=frac)
+        return self.metabolic_model.calculate_walking_energy_kj(
+            geometry=geom,
+            duration_min=eff_duration_min,
+            total_load_kg=total_load_kg,
+            weather=active_weather,
+        )
 
     def estimate_path_kj(
         self,
@@ -62,7 +107,60 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         weather: Optional[WeatherConditions] = None,
     ) -> float:
         """Szacuje łączny wydatek energii [kJ] na całej ścieżce węzłów."""
-        raise NotImplementedError("Szablon metody estimate_path_kj do implementacji w Fazie 1.")
+        if len(path) <= 1:
+            return 0.0
+
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+        total_kj = 0.0
+        for u, v in zip(path[:-1], path[1:]):
+            t_edge = routing_service.get_edge_travel_time(
+                u,
+                v,
+                weather=active_weather,
+                speed_factor=max(speed_factor, 1e-6),
+                is_quad=is_quad_mounted,
+            )
+            total_kj += self.calculate_edge_traversal_kj(
+                u=u,
+                v=v,
+                duration_min=t_edge,
+                routing_service=routing_service,
+                total_load_kg=total_load_kg,
+                is_quad_mounted=is_quad_mounted,
+                weather=active_weather,
+                fraction=1.0,
+            )
+        return total_kj
+
+    def _safe_path(
+        self,
+        origin: NodeId,
+        destination: NodeId,
+        routing_service: AbstractRoutingService,
+        speed_factor: float,
+        is_quad: bool = False,
+    ) -> Sequence[NodeId]:
+        if origin == destination:
+            return [origin]
+        try:
+            return routing_service.get_path(
+                origin,
+                destination,
+                speed_factor=max(speed_factor, 1e-6),
+                is_quad=is_quad,
+            )
+        except Exception:
+            if is_quad:
+                try:
+                    return routing_service.get_path(
+                        origin,
+                        destination,
+                        speed_factor=max(speed_factor, 1e-6),
+                        is_quad=False,
+                    )
+                except Exception:
+                    return [origin]
+            return [origin]
 
     def estimate_return_to_base_kj(
         self,
@@ -77,7 +175,37 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         weather: Optional[WeatherConditions] = None,
     ) -> float:
         """Szacuje koszt energetyczny [kJ] powrotu z bieżącego węzła (i przez ew. `parked_quad_node`) do bazy."""
-        raise NotImplementedError("Szablon metody estimate_return_to_base_kj do implementacji w Fazie 1.")
+        if parked_quad_node is not None and not is_currently_mounted:
+            path_to_quad = self._safe_path(
+                current_node, parked_quad_node, routing_service, foot_speed_factor, is_quad=False
+            )
+            e_foot = self.estimate_path_kj(
+                path_to_quad, routing_service, foot_speed_factor, total_load_kg, is_quad_mounted=False, weather=weather
+            )
+            quad_home_ok = routing_service.is_quad_accessible(parked_quad_node, home_base_node)
+            path_home = self._safe_path(
+                parked_quad_node,
+                home_base_node,
+                routing_service,
+                quad_speed_factor if quad_home_ok else foot_speed_factor,
+                is_quad=quad_home_ok,
+            )
+            e_home = self.estimate_path_kj(
+                path_home,
+                routing_service,
+                quad_speed_factor if quad_home_ok else foot_speed_factor,
+                total_load_kg,
+                is_quad_mounted=quad_home_ok,
+                weather=weather,
+            )
+            return e_foot + e_home
+
+        use_quad = bool(is_currently_mounted and routing_service.is_quad_accessible(current_node, home_base_node))
+        eff_speed = quad_speed_factor if use_quad else foot_speed_factor
+        path = self._safe_path(current_node, home_base_node, routing_service, eff_speed, is_quad=use_quad)
+        return self.estimate_path_kj(
+            path, routing_service, eff_speed, total_load_kg, is_quad_mounted=use_quad, weather=weather
+        )
 
     def estimate_full_mission_kj(
         self,
@@ -93,6 +221,73 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
         evacuation_load_kg: Optional[float] = None,
         evacuation_speed_factor: Optional[float] = None,
         weather: Optional[WeatherConditions] = None,
+        is_quad_mounted: bool = False,
+        quad_speed_factor: float = 2.6,
+        parked_quad_node: Optional[NodeId] = None,
     ) -> float:
-        """Szacuje całkowity koszt energetyczny [kJ] nowej misji wraz z ewakuacją i powrotem do bazy macierzystej."""
-        raise NotImplementedError("Szablon metody estimate_full_mission_kj do implementacji w Fazie 1.")
+        """
+        Szacuje całkowity koszt energetyczny [kJ] nowej misji wraz z ewentualną jazdą quadem ATV
+        (Burr et al. 2010), pracą `ON_SCENE`, ewakuacją (Campbell et al. 2019) i powrotem do bazy macierzystej.
+        """
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+
+        # 1. Dojście / dojazd do miejsca zdarzenia
+        outbound_quad = bool(is_quad_mounted and routing_service.is_quad_accessible(start_node, target_node))
+        outbound_speed = quad_speed_factor if outbound_quad else foot_speed_factor
+        outbound_path = self._safe_path(
+            start_node, target_node, routing_service, outbound_speed, is_quad=outbound_quad
+        )
+        e_outbound = self.estimate_path_kj(
+            outbound_path,
+            routing_service,
+            outbound_speed,
+            outbound_load_kg,
+            is_quad_mounted=outbound_quad,
+            weather=active_weather,
+        )
+
+        # 2. Praca ratownicza na miejscu zdarzenia
+        e_scene = self.metabolic_model.calculate_stationary_work_energy_kj(
+            duration_min=max(0.0, float(rescue_duration_min)),
+            activity_mode=on_scene_mode,
+            weather=active_weather,
+        )
+
+        # 3. Ewentualna ewakuacja poszkodowanego do bazy przekazania PRM
+        e_evac = 0.0
+        return_origin = target_node
+        if handoff_base_node is not None and handoff_base_node != target_node:
+            default_evac_ratio = EvacuationKinematicsConfig().stretcher_flat_speed_ratio
+            evac_speed = (
+                evacuation_speed_factor
+                if evacuation_speed_factor is not None
+                else (foot_speed_factor * default_evac_ratio)
+            )
+            evac_load = evacuation_load_kg if evacuation_load_kg is not None else outbound_load_kg
+            evac_path = self._safe_path(target_node, handoff_base_node, routing_service, evac_speed, is_quad=False)
+            e_evac = self.estimate_path_kj(
+                evac_path, routing_service, evac_speed, evac_load, is_quad_mounted=False, weather=active_weather
+            )
+            return_origin = handoff_base_node
+
+        # 4. Powrót do bazy macierzystej (uwzględniając quada lub zaparkowany pojazd w terenie)
+        return_mounted = bool(outbound_quad and handoff_base_node is None)
+        effective_parked = parked_quad_node
+        if is_quad_mounted and not outbound_quad and effective_parked is None:
+            effective_parked = start_node
+        elif outbound_quad and handoff_base_node is not None and effective_parked is None:
+            effective_parked = target_node
+
+        e_return = self.estimate_return_to_base_kj(
+            current_node=return_origin,
+            home_base_node=home_base_node,
+            routing_service=routing_service,
+            foot_speed_factor=foot_speed_factor,
+            total_load_kg=outbound_load_kg,
+            parked_quad_node=effective_parked,
+            is_currently_mounted=return_mounted,
+            quad_speed_factor=quad_speed_factor,
+            weather=active_weather,
+        )
+
+        return e_outbound + e_scene + e_evac + e_return

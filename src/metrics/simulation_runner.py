@@ -30,6 +30,7 @@ from src.core.stochastic_generator import (
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.gorce_trails_network import GorceTrailRoutingService, GORCE_TRAIL_NODES
 from src.routing.weather_conditions import WeatherConditions
+from src.sar.coordination.lost_person_spec import ISRIDLostPersonProfileSampler, LostPersonSpec
 
 
 # ==============================================================================
@@ -180,6 +181,11 @@ class BenchmarkDataset:
                     "incident_type": inc.incident_type,
                     "description": inc.description,
                     "report_delay_min": inc.report_delay_min,
+                    "lost_person_spec": (
+                        inc.lost_person_spec.to_dict()
+                        if isinstance(inc.lost_person_spec, LostPersonSpec)
+                        else None
+                    ),
                 }
                 for inc in self.incidents
             ]
@@ -204,8 +210,27 @@ class BenchmarkDataset:
             seed = data.get("seed", None)
             metadata = data.get("metadata", {})
 
+        fallback_sampler = ISRIDLostPersonProfileSampler()
         incidents: List[Incident] = []
         for item in raw_incidents:
+            inc_type = item.get("incident_type", "TRAUMA")
+            raw_spec = item.get("lost_person_spec")
+            report_delay = float(item.get("report_delay_min", 0.0))
+            if raw_spec is not None:
+                lp_spec: Optional[LostPersonSpec] = LostPersonSpec.from_dict(raw_spec)
+                if report_delay <= 0.0:
+                    report_delay = float(lp_spec.report_delay_min)
+            elif str(inc_type).upper() == "SEARCH":
+                lp_spec = fallback_sampler.derive_deterministic_profile(
+                    incident_key=str(item["incident_id"]),
+                    dataset_seed=seed,
+                    fallback_report_delay_min=report_delay if report_delay > 0.0 else 60.0,
+                )
+                if report_delay <= 0.0:
+                    report_delay = float(lp_spec.report_delay_min)
+            else:
+                lp_spec = None
+
             inc = Incident(
                 incident_id=item["incident_id"],
                 target_node=item["target_node"],
@@ -213,9 +238,10 @@ class BenchmarkDataset:
                 required_rescuers=item.get("required_rescuers", 1),
                 rescue_duration=item.get("rescue_duration", 30.0),
                 created_at=item.get("created_at", 0.0),
-                incident_type=item.get("incident_type", "TRAUMA"),
+                incident_type=inc_type,
                 description=item.get("description", ""),
-                report_delay_min=float(item.get("report_delay_min", 0.0)),
+                report_delay_min=report_delay,
+                lost_person_spec=lp_spec,
             )
             incidents.append(inc)
 

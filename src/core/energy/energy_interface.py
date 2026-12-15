@@ -223,6 +223,9 @@ class AbstractMissionEnergyEstimator(ABC):
         evacuation_load_kg: Optional[float] = None,
         evacuation_speed_factor: Optional[float] = None,
         weather: Optional[WeatherConditions] = None,
+        is_quad_mounted: bool = False,
+        quad_speed_factor: float = 2.6,
+        parked_quad_node: Optional[NodeId] = None,
     ) -> float:
         """Szacuje całkowity koszt energetyczny [kJ] nowej misji (dojście + praca ON_SCENE + ewakuacja + powrót)."""
         raise NotImplementedError

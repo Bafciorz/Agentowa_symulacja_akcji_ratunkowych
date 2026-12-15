@@ -1,0 +1,222 @@
+"""
+Testy jednostkowe i integracyjne Fazy 3:
+- `DispatchEligibilityEvaluator`: tryb abstrakcyjny `base is None`, odrzucenie energetyczne
+  (`REJECT_INSUFFICIENT_ENERGY`), próg zysku 5.0 min dla `FIRST_RESPONDER` vs `SKIP_KEEP_RETURNING_NO_EQUIPMENT`,
+- równoległe dysponowanie `FIRST_RESPONDER` (ze szlaku bez AED) + `EQUIPMENT_SUPPORT` (z bazy z AED)
+  wraz z barierą `equipment_ready_event` i poborem energii wczesnej RKO,
+- zakaz wywłaszczania patrolu w nieprzerywalnym stanie `EVACUATING`,
+- poprawka `M1` (`arrival_events` rozszerzane do pełnego składu i przycinane przy wywłaszczeniu przed przybyciem).
+"""
+
+import pytest
+import simpy
+
+from src.core import (
+    CandidateDispatchDecision,
+    DispatchEligibilityEvaluator,
+    Dispatcher,
+    EquipmentItem,
+    Incident,
+    MissionRole,
+    PatrolPolicy,
+    Priority,
+    RescueBase,
+    Rescuer,
+    RescuerEnergyTracker,
+    RescuerState,
+)
+from src.routing import MockRoutingService
+
+
+def test_eligibility_evaluator_abstract_fleet_energy_and_first_responder_threshold():
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+    evaluator = DispatchEligibilityEvaluator()
+
+    # 1. Flota bez baz (base is None) -> omija blokadę magazynową AED/noszy
+    r_abstract = Rescuer(env, "R_ABS", base_node=0, routing_service=routing)
+    assert evaluator.fleet_manages_equipment([r_abstract]) is False
+    inc_crit = Incident("W_CRIT", target_node=4, priority=Priority.CRITICAL, incident_type="CRITICAL_CARDIAC")
+    verdict_abs = evaluator.evaluate_candidate_unit(
+        unit=[r_abstract],
+        unit_eta_min=12.0,
+        incident=inc_crit,
+        fleet=[r_abstract],
+        routing_service=routing,
+        now_min=0.0,
+    )
+    assert verdict_abs.decision == CandidateDispatchDecision.DISPATCH_FULL
+
+    # 2. Flota z bazą: zmęczony ratownik na szlaku (10% energii) zostaje odrzucony (REJECT_INSUFFICIENT_ENERGY)
+    base = RescueBase("B1", "Baza 1", 49.54, 20.11, node_id=0, professionals=2, aed_units=1)
+    base.reset_runtime_resources(env)
+    low_tracker = RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.10)
+    low_tracker.mark_active_departure(0.0)
+    r_tired_trail = Rescuer(env, "R_TIRED", routing_service=routing, base=base, energy_tracker=low_tracker)
+    r_tired_trail.current_node = 3
+    r_tired_trail.state = RescuerState.RETURNING
+
+    r_base = Rescuer(env, "R_BASE", routing_service=routing, base=base)
+    fleet = [r_tired_trail, r_base]
+    assert evaluator.fleet_manages_equipment(fleet) is True
+
+    verdict_low_e = evaluator.evaluate_candidate_unit(
+        unit=[r_tired_trail],
+        unit_eta_min=3.0,
+        incident=inc_crit,
+        fleet=fleet,
+        routing_service=routing,
+        now_min=0.0,
+        best_equipped_base_eta_min=12.0,
+    )
+    assert verdict_low_e.decision == CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+    assert verdict_low_e.is_eligible is False
+
+    # 3. Świeży ratownik na szlaku bez AED:
+    #    - zysk 9.0 min (>= 5.0 min) -> DISPATCH_AS_FIRST_RESPONDER
+    #    - zysk 3.0 min (< 5.0 min)  -> SKIP_KEEP_RETURNING_NO_EQUIPMENT
+    r_fresh_trail = Rescuer(env, "R_FRESH_TRAIL", routing_service=routing, base=base)
+    r_fresh_trail.current_node = 3
+    r_fresh_trail.state = RescuerState.RETURNING
+
+    v_fr = evaluator.evaluate_candidate_unit(
+        unit=[r_fresh_trail],
+        unit_eta_min=3.0,
+        incident=inc_crit,
+        fleet=[r_fresh_trail, r_base],
+        routing_service=routing,
+        now_min=0.0,
+        best_equipped_base_eta_min=12.0,
+    )
+    assert v_fr.decision == CandidateDispatchDecision.DISPATCH_AS_FIRST_RESPONDER
+    assert v_fr.assigned_role == MissionRole.FIRST_RESPONDER
+    assert EquipmentItem.AED in v_fr.missing_equipment
+
+    v_skip = evaluator.evaluate_candidate_unit(
+        unit=[r_fresh_trail],
+        unit_eta_min=9.0,
+        incident=inc_crit,
+        fleet=[r_fresh_trail, r_base],
+        routing_service=routing,
+        now_min=0.0,
+        best_equipped_base_eta_min=12.0,
+    )
+    assert v_skip.decision == CandidateDispatchDecision.SKIP_KEEP_RETURNING_NO_EQUIPMENT
+    assert v_skip.is_eligible is False
+
+
+def test_simpy_first_responder_and_equipment_support_coordination():
+    """
+    Ratownik wracający ze szlaku (węzeł 5, brak AED) ma 3 min do incydentu CRITICAL w węźle 6,
+    podczas gdy zespół z bazy (węzeł 0, ma AED) ma 18 min (zysk = 15 min >= 5 min).
+    Dispatcher wysyła obu: FIRST_RESPONDER dociera w t=3, prowadzi RKO czekając na equipment_ready_event,
+    EQUIPMENT_SUPPORT dociera z AED w t=18, odblokowuje akcję i razem kończą leczenie + ewakuację.
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+    base = RescueBase("B0", "Baza 0", 49.54, 20.11, node_id=0, professionals=2, aed_units=1, has_ambulance_access=True)
+    base.reset_runtime_resources(env)
+
+    r_trail = Rescuer(env, "GOPR_Trail", routing_service=routing, base=base)
+    r_base = Rescuer(env, "GOPR_Base", routing_service=routing, base=base)
+    disp = Dispatcher(env, [r_trail, r_base], routing_service=routing)
+
+    # Ustawiamy r_trail w trakcie powrotu z węzła 5 bez AED
+    r_trail.current_node = 5
+    r_trail.state = RescuerState.RETURNING
+    r_trail.process = env.process(r_trail._mission_lifecycle())
+
+    inc_crit = Incident(
+        "W_NZK",
+        target_node=6,
+        priority=Priority.CRITICAL,
+        incident_type="CRITICAL_CARDIAC",
+        required_rescuers=1,
+        rescue_duration=10.0,
+    )
+    disp.handle_incident(inc_crit)
+
+    assert inc_crit.rescuer_roles["GOPR_Trail"] == MissionRole.FIRST_RESPONDER
+    assert inc_crit.rescuer_roles["GOPR_Base"] == MissionRole.EQUIPMENT_SUPPORT
+    assert len(inc_crit.arrival_events) == 2
+
+    # W t=5.0: FIRST_RESPONDER już na miejscu (stabilizuje, czeka na AED), EQUIPMENT_SUPPORT w drodze z AED
+    env.run(until=5.0)
+    assert r_trail.state == RescuerState.ON_SCENE
+    assert r_base.state == RescuerState.EN_ROUTE
+    assert r_base.has_aed is True
+    assert inc_crit.equipment_ready_event is not None
+    assert inc_crit.equipment_ready_event.triggered is False
+    assert inc_crit.is_resolved is False
+    energy_before_cpr_wait = r_trail.energy_tracker.current_energy_kj(5.0)
+
+    # W t=19.0: EQUIPMENT_SUPPORT dotarł w t=18.0, odblokował equipment_ready_event; oboje pracują 10 min do t=28.0
+    env.run(until=19.0)
+    assert inc_crit.equipment_ready_event.triggered is True
+    assert r_trail.energy_tracker.current_energy_kj(19.0) < energy_before_cpr_wait
+    assert inc_crit.is_resolved is False
+
+    # W t=28.5: akcja medyczna zakończona (is_resolved=True w t=28.0), trwa nieprzerywalna ewakuacja
+    env.run(until=28.5)
+    assert inc_crit.is_resolved is True
+    assert inc_crit.resolved_time == pytest.approx(28.0, abs=0.1)
+    assert r_trail.state == RescuerState.EVACUATING
+    assert r_base.state == RescuerState.EVACUATING
+
+    # Po zakończeniu ewakuacji do bazy 0 cały sprzęt wraca na stan
+    env.run(until=100.0)
+    assert inc_crit.is_evacuated is True
+    assert base.available_aed == 1
+    assert r_trail.state == RescuerState.IDLE and r_base.state == RescuerState.IDLE
+
+
+def test_evacuating_rescuer_cannot_be_preempted_by_critical_triage():
+    """Weryfikacja twardej ochrony fazy EVACUATING przed wywłaszczeniem Triage."""
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+    base = RescueBase("B0", "Baza 0", 49.54, 20.11, node_id=0, professionals=2, stretchers=1, has_ambulance_access=True)
+    base.reset_runtime_resources(env)
+
+    r1 = Rescuer(env, "R1", routing_service=routing, base=base)
+    r2 = Rescuer(env, "R2", routing_service=routing, base=base)
+    disp = Dispatcher(env, [r1, r2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+
+    inc_high = Incident("W_HIGH", target_node=2, priority=Priority.HIGH, incident_type="MAJOR_TRAUMA", rescue_duration=4.0)
+    inc_crit = Incident("W_CRIT", target_node=1, priority=Priority.CRITICAL, incident_type="CRITICAL_CARDIAC", rescue_duration=5.0)
+
+    def scenario():
+        disp.handle_incident(inc_high)
+        # Dojście ~5.2 min + ON_SCENE 4.0 min = ~9.2 min -> w t=11.0 zespół jest w trakcie EVACUATING!
+        yield env.timeout(11.0)
+        assert r1.state == RescuerState.EVACUATING and r2.state == RescuerState.EVACUATING
+        disp.handle_incident(inc_crit)
+        # Nie wolno wywłaszczyć patrolu z EVACUATING -> W_CRIT musi poczekać w kolejce!
+        assert r1.current_incident is inc_high
+        assert inc_crit in disp.pending_incidents
+
+    env.process(scenario())
+    env.run(until=60.0)
+    assert inc_high.is_evacuated is True
+    # Po powrocie pary z ewakuacji do bazy i oddaniu noszy para podejmuje W_CRIT z kolejki (test poprawki H3!)
+    assert inc_crit.is_resolved is True
+
+
+def test_incident_release_preempted_rescuer_trims_extra_arrival_slots():
+    env = simpy.Environment()
+    inc = Incident("W_TRIM", target_node=2, priority=Priority.CRITICAL, required_rescuers=2)
+    inc.init_events(env)
+    inc.assigned_rescuers.extend(["R1", "R2", "R3", "R4"])
+    inc.arrival_events.extend([env.event(), env.event()])
+    assert len(inc.arrival_events) == 4
+
+    # R4 zostaje wywłaszczony przed dotarciem -> liczba slotów powinna spaść do 3 (bez zakleszczenia AllOf)
+    inc.release_preempted_rescuer("R4")
+    assert len(inc.assigned_rescuers) == 3
+    assert len(inc.arrival_events) == 3
+
+    # R1 dociera i następnie zostaje wywłaszczony -> liczba slotów nadal >= required_rescuers (2)
+    inc.register_arrival(env, "R1")
+    inc.release_preempted_rescuer("R1")
+    assert len(inc.assigned_rescuers) == 2
+    assert len(inc.arrival_events) == 2
+    assert all(not ev.triggered for ev in inc.arrival_events)

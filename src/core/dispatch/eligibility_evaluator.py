@@ -1,5 +1,12 @@
 """
 Implementacja ewaluatora kwalifikowalności patroli dla `Dispatcher` (`DispatchEligibilityEvaluator`).
+
+Źródła literaturowe:
+- Wu & Wang (2002), Ergonomics, 45(4), 280-289 — rezerwa energetyczna ratownika przed podjęciem kolejnej akcji.
+- Jentjens & Jeukendrup (2003), Sports Medicine, 33(2), 117-144 — zasób glikogenu mięśniowego (8370 kJ).
+- Campbell, Sullivan et al. (2021), Wilderness & Environmental Medicine — tempo ewakuacji noszowej 0.47x.
+- Wytyczne ERC / GOPR — wczesna defibrylacja AED i rola patrolu pierwszego kontaktu (`FIRST_RESPONDER`)
+  przy zysku czasu dotarcia >= 5.0 min względem zespołu ze sprzętem z bazy.
 """
 
 from __future__ import annotations
@@ -8,13 +15,17 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 from src.core.dispatch.eligibility_interface import (
     AbstractDispatchEligibilityEvaluator,
+    CandidateDispatchDecision,
     DispatchEligibilityConfig,
     EligibilityVerdict,
+    MissionRole,
 )
-from src.core.energy.energy_interface import AbstractMissionEnergyEstimator
+from src.core.energy.energy_interface import AbstractMissionEnergyEstimator, RescuerActivityMode
 from src.core.energy.mission_energy_estimator import MissionEnergyEstimator
-from src.core.equipment.equipment_interface import AbstractEquipmentRequirementPolicy
+from src.core.equipment.equipment_interface import AbstractEquipmentRequirementPolicy, EquipmentItem
 from src.core.equipment.equipment_policy import GOPREquipmentRequirementPolicy
+from src.core.evacuation.evacuation_interface import EvacuationKinematicsConfig
+from src.core.incident import Priority
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
 
@@ -34,6 +45,7 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         config: Optional[DispatchEligibilityConfig] = None,
         equipment_policy: Optional[AbstractEquipmentRequirementPolicy] = None,
         energy_estimator: Optional[AbstractMissionEnergyEstimator] = None,
+        evacuation_kinematics: Optional[EvacuationKinematicsConfig] = None,
     ) -> None:
         self.config = config or DispatchEligibilityConfig()
         self.equipment_policy: AbstractEquipmentRequirementPolicy = (
@@ -42,10 +54,17 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         self.energy_estimator: AbstractMissionEnergyEstimator = (
             energy_estimator or MissionEnergyEstimator()
         )
+        self._evacuation_kinematics: EvacuationKinematicsConfig = (
+            evacuation_kinematics or EvacuationKinematicsConfig()
+        )
 
     def fleet_manages_equipment(self, fleet: Sequence["Rescuer"]) -> bool:
-        """Sprawdza, czy w puli ratowników funkcjonują magazyny sprzętowe `RescueBase`."""
-        raise NotImplementedError("Szablon metody fleet_manages_equipment do implementacji w Fazie 3.")
+        """
+        Sprawdza, czy w puli ratowników funkcjonują magazyny sprzętowe `RescueBase`.
+        Dla trybu abstrakcyjnego (`all(r.base is None)`) zwraca `False`, co zachowuje kompatybilność
+        z testami jednostkowymi bez magazynów bazy i zapobiega zakleszczeniu na `equipment_ready_event`.
+        """
+        return any(getattr(r, "base", None) is not None for r in fleet)
 
     def _verify_unit_energy_budget(
         self,
@@ -55,8 +74,121 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         now_min: float,
         weather: Optional[WeatherConditions] = None,
     ) -> tuple[bool, float]:
-        """Weryfikuje budżet energetyczny wszystkich członków zespołu przy pomocy `energy_estimator`."""
-        raise NotImplementedError("Szablon metody _verify_unit_energy_budget do implementacji w Fazie 3.")
+        """
+        Weryfikuje budżet energetyczny wszystkich członków zespołu przy pomocy `energy_estimator`
+        (Pandolf 1977 / Santee 2001 / Baubin 1996 / Campbell-Sullivan 2021 / Wu & Wang 2002).
+
+        Zwraca krotkę `(wszyscy_spełniają_rezerwę, maksymalny_szacowany_koszt_kJ)`.
+        """
+        from src.core.rescuer import RescuerState
+
+        if not unit:
+            return False, 0.0
+
+        req_eq = self.equipment_policy.required_equipment(incident)
+        load_spec = self.equipment_policy.load_spec
+        team_size = max(1, len(unit))
+        inc_type = str(incident.incident_type).upper()
+        is_cardiac = inc_type == "CRITICAL_CARDIAC" or incident.priority >= Priority.CRITICAL
+        is_major = inc_type == "MAJOR_TRAUMA" or incident.priority == Priority.HIGH
+        requires_stretcher_evac = is_cardiac or is_major
+
+        on_scene_mode = (
+            (
+                RescuerActivityMode.ON_SCENE_CPR_SOLO
+                if team_size == 1
+                else RescuerActivityMode.ON_SCENE_CPR_TEAM
+            )
+            if is_cardiac
+            else RescuerActivityMode.ON_SCENE_TRAUMA_CARE
+        )
+
+        all_ok = True
+        max_est_kj = 0.0
+
+        for rescuer in unit:
+            tracker = getattr(rescuer, "energy_tracker", None)
+            if tracker is None:
+                continue
+
+            at_home_base = (
+                rescuer.state in (RescuerState.IDLE, RescuerState.RETURNING)
+                and rescuer.current_incident is None
+                and rescuer.current_node == rescuer.base_node
+                and rescuer._mid_edge is None
+                and rescuer.base is not None
+            )
+            will_carry_aed = bool(
+                rescuer.has_aed
+                or (at_home_base and EquipmentItem.AED in req_eq and rescuer.base.available_aed > 0)
+            )
+            will_carry_stretcher = bool(
+                rescuer.has_stretcher
+                or (
+                    at_home_base
+                    and EquipmentItem.STRETCHER in req_eq
+                    and rescuer.base.available_stretchers > 0
+                )
+            )
+
+            outbound_load_kg = load_spec.base_pack_kg + self.equipment_policy.compute_extra_load_per_rescuer_kg(
+                has_aed=will_carry_aed,
+                has_empty_stretcher=will_carry_stretcher,
+                is_evacuating_stretcher=False,
+                team_size=team_size,
+            )
+
+            fatigue_mod = tracker.speed_fatigue_modifier(now_min)
+            base_foot_speed = float(getattr(rescuer, "foot_speed_factor", rescuer.speed_factor))
+            eff_foot_speed = max(0.1, base_foot_speed * fatigue_mod)
+
+            if requires_stretcher_evac:
+                handoff_base_node = rescuer.base_node
+                evac_team = max(team_size, int(incident.required_rescuers))
+                evacuation_load_kg = (
+                    load_spec.base_pack_kg
+                    + self.equipment_policy.compute_extra_load_per_rescuer_kg(
+                        has_aed=will_carry_aed,
+                        has_empty_stretcher=False,
+                        is_evacuating_stretcher=True,
+                        team_size=evac_team,
+                    )
+                )
+                evacuation_speed_factor = max(
+                    0.1, eff_foot_speed * self._evacuation_kinematics.stretcher_flat_speed_ratio
+                )
+            else:
+                handoff_base_node = None
+                evacuation_load_kg = None
+                evacuation_speed_factor = None
+
+            qc = getattr(rescuer, "active_quad_controller", None)
+            is_mounted = bool(getattr(rescuer, "is_using_quad", False) and not getattr(rescuer, "disable_quads", False))
+            parked_node = qc.parked_at_node if qc is not None else None
+
+            est_kj = self.energy_estimator.estimate_full_mission_kj(
+                start_node=rescuer.current_node,
+                target_node=incident.target_node,
+                home_base_node=rescuer.base_node,
+                routing_service=routing_service,
+                rescue_duration_min=float(incident.rescue_duration),
+                foot_speed_factor=eff_foot_speed,
+                outbound_load_kg=outbound_load_kg,
+                on_scene_mode=on_scene_mode,
+                handoff_base_node=handoff_base_node,
+                evacuation_load_kg=evacuation_load_kg,
+                evacuation_speed_factor=evacuation_speed_factor,
+                weather=weather,
+                is_quad_mounted=is_mounted,
+                quad_speed_factor=float(getattr(rescuer, "quad_speed_factor", 2.6)),
+                parked_quad_node=parked_node,
+            )
+            max_est_kj = max(max_est_kj, est_kj)
+
+            if not tracker.can_afford_kj(now_min, est_kj):
+                all_ok = False
+
+        return all_ok, max_est_kj
 
     def evaluate_candidate_unit(
         self,
@@ -69,5 +201,94 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         best_equipped_base_eta_min: Optional[float] = None,
         weather: Optional[WeatherConditions] = None,
     ) -> EligibilityVerdict:
-        """Ocenia kandydujący patrol pod kątem energii i sprzętu, zwracając `EligibilityVerdict`."""
-        raise NotImplementedError("Szablon metody evaluate_candidate_unit do implementacji w Fazie 3.")
+        """
+        Ocenia kandydujący patrol pod kątem budżetu energetycznego i dostępności sprzętu (AED/nosze),
+        zwracając `EligibilityVerdict`:
+        1. Patrol ze szlaku nieposiadający bezpiecznej rezerwy energii (Wu & Wang 2002) zostaje odrzucony
+           (`REJECT_INSUFFICIENT_ENERGY`), aby mógł bezpiecznie wrócić do bazy na regenerację.
+        2. Jeśli flota nie posiada baz (`all(r.base is None)`) lub sprawdzanie sprzętu jest wyłączone ->
+           `DISPATCH_FULL`.
+        3. Patrol spełniający zapotrzebowanie na brakujący jeszcze sprzęt -> `DISPATCH_FULL`.
+        4. Patrol bez wymaganego sprzętu, ale szybszy o >= `first_responder_min_eta_gain_min` (dom. 5.0 min)
+           względem najszybszego zespołu ze sprzętem z bazy -> `DISPATCH_AS_FIRST_RESPONDER`.
+        5. W przeciwnym razie -> `SKIP_KEEP_RETURNING_NO_EQUIPMENT`.
+        """
+        from src.core.rescuer import RescuerState
+
+        eta = float(unit_eta_min)
+        if not unit:
+            return EligibilityVerdict(
+                decision=CandidateDispatchDecision.SKIP_KEEP_RETURNING_NO_EQUIPMENT,
+                assigned_role=None,
+                estimated_eta_min=float("inf"),
+                estimated_energy_kj=0.0,
+            )
+
+        is_on_trail = any(
+            r.current_node != r.base_node
+            or r._mid_edge is not None
+            or r.state not in (RescuerState.IDLE, RescuerState.RETURNING)
+            for r in unit
+        )
+
+        can_afford, est_kj = self._verify_unit_energy_budget(
+            unit=unit,
+            incident=incident,
+            routing_service=routing_service,
+            now_min=now_min,
+            weather=weather,
+        )
+
+        is_recovering_exhausted = any(
+            getattr(r, "energy_tracker", None) is not None
+            and r.energy_tracker.energy_ratio(now_min) < r.energy_tracker.physiology.fatigue_threshold_ratio
+            for r in unit
+        )
+        if self.config.enforce_energy_threshold and not can_afford and (is_on_trail or is_recovering_exhausted):
+            return EligibilityVerdict(
+                decision=CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY,
+                assigned_role=None,
+                estimated_eta_min=eta,
+                estimated_energy_kj=est_kj,
+            )
+
+        if not self.config.enforce_equipment_check or not self.fleet_manages_equipment(fleet):
+            return EligibilityVerdict(
+                decision=CandidateDispatchDecision.DISPATCH_FULL,
+                assigned_role=MissionRole.FULL_ASSIGNMENT,
+                estimated_eta_min=eta,
+                estimated_energy_kj=est_kj,
+            )
+
+        assigned_rescuers = [r for r in fleet if r.agent_id in incident.assigned_rescuers]
+        still_needed = self.equipment_policy.missing_equipment_on_incident(incident, assigned_rescuers)
+        accessible = self.equipment_policy.equipment_accessible_to_unit(unit)
+        missing = still_needed - accessible
+
+        if not missing:
+            return EligibilityVerdict(
+                decision=CandidateDispatchDecision.DISPATCH_FULL,
+                assigned_role=MissionRole.FULL_ASSIGNMENT,
+                estimated_eta_min=eta,
+                estimated_energy_kj=est_kj,
+            )
+
+        if (
+            best_equipped_base_eta_min is not None
+            and (float(best_equipped_base_eta_min) - eta) >= self.config.first_responder_min_eta_gain_min
+        ):
+            return EligibilityVerdict(
+                decision=CandidateDispatchDecision.DISPATCH_AS_FIRST_RESPONDER,
+                assigned_role=MissionRole.FIRST_RESPONDER,
+                estimated_eta_min=eta,
+                estimated_energy_kj=est_kj,
+                missing_equipment=frozenset(missing),
+            )
+
+        return EligibilityVerdict(
+            decision=CandidateDispatchDecision.SKIP_KEEP_RETURNING_NO_EQUIPMENT,
+            assigned_role=None,
+            estimated_eta_min=eta,
+            estimated_energy_kj=est_kj,
+            missing_equipment=frozenset(missing),
+        )

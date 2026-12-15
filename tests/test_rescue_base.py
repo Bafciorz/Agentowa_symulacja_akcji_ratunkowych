@@ -13,7 +13,13 @@ from src.core import (
     wgs84_to_epsg2180,
 )
 from src.metrics.simulation_runner import BenchmarkDataset, run_simulation_evaluation
-from src.routing import GorceTrailRoutingService, MockRoutingService, build_gorce_trails_graph
+from src.routing import (
+    GorceTrailRoutingService,
+    MockRoutingService,
+    QuadRouteConfig,
+    QuadRoutePlanner,
+    build_gorce_trails_graph,
+)
 
 
 def test_default_candidate_bases_catalog_and_subset_selection():
@@ -271,8 +277,26 @@ def test_quad_not_checked_out_for_non_quad_accessible_destination():
     )
     base.reset_runtime_resources(env)
 
-    r_offtrail = Rescuer(env, "GOPR_Offtrail", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
-    r_trail = Rescuer(env, "GOPR_Trail", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
+    # Tryb bez Park & Hike (strict quad_accessible do samego celu; Park & Hike testowany osobno w test_quad_park_and_hike.py)
+    strict_planner = QuadRoutePlanner(QuadRouteConfig(allow_park_and_hike=False))
+    r_offtrail = Rescuer(
+        env,
+        "GOPR_Offtrail",
+        routing_service=routing,
+        speed_factor=1.0,
+        base=base,
+        quad_speed_factor=2.6,
+        quad_route_planner=strict_planner,
+    )
+    r_trail = Rescuer(
+        env,
+        "GOPR_Trail",
+        routing_service=routing,
+        speed_factor=1.0,
+        base=base,
+        quad_speed_factor=2.6,
+        quad_route_planner=strict_planner,
+    )
 
     # 1. Wypadek poza szlakiem -> quad nie może zostać pobrany
     inc_offtrail = Incident(

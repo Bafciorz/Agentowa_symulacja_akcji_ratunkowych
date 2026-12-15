@@ -66,8 +66,29 @@ class AbstractRoutingService(ABC):
         destination: Union[int, str],
     ) -> bool:
         """
-        Sprawdza, czy istnieje przejezdna wyłącznie dla quada trasa (lub bezpośrednia krawędź)
-        pomiędzy `origin` a `destination` (`quad_accessible == True`).
+        Sprawdza, czy istnieje przejezdna wyłącznie dla quada trasa pomiędzy `origin` a `destination`
+        (`quad_accessible == True`, z fallbackiem do `on_path` w grafach bez prekomputacji).
         """
-        raise NotImplementedError("Szablon metody is_quad_accessible do implementacji w Fazie 2.")
+        if origin == destination:
+            return True
+        graph = getattr(self, "graph", None)
+        if graph is None:
+            return True
+        if origin not in graph or destination not in graph:
+            return False
+        if graph.has_edge(origin, destination):
+            ed = graph.get_edge_data(origin, destination) or {}
+            if bool(ed.get("quad_accessible", ed.get("on_path", True))):
+                return True
+        try:
+            path = self.get_path(origin, destination, is_quad=True)
+        except Exception:
+            return False
+        if not path or len(path) <= 1:
+            return False
+        for u, v in zip(path[:-1], path[1:]):
+            ed = graph.get_edge_data(u, v)
+            if ed is None or not bool(ed.get("quad_accessible", ed.get("on_path", True))):
+                return False
+        return True
 

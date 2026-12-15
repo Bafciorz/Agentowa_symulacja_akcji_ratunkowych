@@ -1,18 +1,25 @@
 """
 Kontrakt bazowy taktyk poszukiwawczych (`AbstractSearchTactic`), kompozyt wieloetapowy (`TacticPipeline`)
 oraz tabela górskich kwartyli odległości ISRID (`ISRID_MOUNTAIN_QUARTILES`, Koester 2008).
+
+Źródła literaturowe:
+- Koester, R. J. (2008). *Lost Person Behavior: A Search and Rescue Guide on Where to Look —
+  for Land, Air and Water*. dbS Productions (statystyki górskie ISRID Q25/Q50/Q75/Q95).
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import math
 from typing import Dict, List, Optional, Sequence, Union
 
+import networkx as nx
 import numpy as np
 
 from src.routing.rescuee.rescuee_state import LostPersonCategory
 from src.routing.routing_interface import AbstractRoutingService
+from src.routing.terrain_geometry import get_node_xy
 from src.sar.coordination.search_context import SearchOperationContext
 
 NodeId = Union[int, str]
@@ -43,6 +50,7 @@ ISRID_MOUNTAIN_QUARTILES: Dict[LostPersonCategory, ISRIDMountainQuartiles] = {
 class AbstractSearchTactic(ABC):
     """
     Abstrakcyjny interfejs pojedynczej strategii poszukiwawczej (Strategy Pattern / Open-Closed Principle).
+    Udostępnia również wspólne chronione metody pomocnicze dla taktyk pochodnych (dystans, woda, rezerwacja, krok A*).
     """
 
     @property
@@ -82,6 +90,80 @@ class AbstractSearchTactic(ABC):
         """Sprawdza, czy bieżąca faza taktyki wyczerpała swój docelowy obszar."""
         return False
 
+    @staticmethod
+    def _distance_m(graph: nx.DiGraph, node_a: NodeId, node_b: NodeId) -> float:
+        """Wylicza odległość euklidesową [m] między węzłami na podstawie `get_node_xy` (fallback `0.0`/`inf`)."""
+        if node_a == node_b:
+            return 0.0
+        xy_a = get_node_xy(graph, node_a)
+        xy_b = get_node_xy(graph, node_b)
+        if xy_a is not None and xy_b is not None:
+            return math.hypot(xy_b[0] - xy_a[0], xy_b[1] - xy_a[1])
+        edge_data = graph.get_edge_data(node_a, node_b) or graph.get_edge_data(node_b, node_a)
+        if edge_data is not None:
+            return float(edge_data.get("distance_2d", edge_data.get("distance_3d", 0.0)))
+        return math.inf
+
+    @staticmethod
+    def _is_within_radius(graph: nx.DiGraph, center: NodeId, candidate: NodeId, max_radius_m: float) -> bool:
+        """Sprawdza, czy węzeł leży w promieniu `max_radius_m` od `center` (lub dopuszcza brak współrzędnych)."""
+        if center == candidate:
+            return True
+        xy_c = get_node_xy(graph, center)
+        xy_n = get_node_xy(graph, candidate)
+        if xy_c is None or xy_n is None:
+            return True
+        return math.hypot(xy_n[0] - xy_c[0], xy_n[1] - xy_c[1]) <= max_radius_m
+
+    @staticmethod
+    def _is_claimed_by_other(group_id: str, node_id: NodeId, context: SearchOperationContext) -> bool:
+        """Zwraca `True`, jeśli inny patrol zarezerwował już węzeł `node_id` na tablicy koordynacyjnej."""
+        for other_group, claimed_node in context.claimed_targets.items():
+            if other_group != group_id and claimed_node == node_id:
+                return True
+        return False
+
+    @staticmethod
+    def _is_water_node(graph: nx.DiGraph, node_id: NodeId) -> bool:
+        """Sprawdza, czy węzeł reprezentuje ciek wodny lub jego strefę przybrzeżną (spójnie z modelem LPB)."""
+        if node_id not in graph:
+            return False
+        data = graph.nodes[node_id]
+        if data.get("is_stream") or data.get("near_water"):
+            return True
+        try:
+            return float(data.get("water_proximity", 0.0)) > 0.0
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _step_toward(
+        current_node: NodeId,
+        target_node: NodeId,
+        routing_service: AbstractRoutingService,
+        is_quad: bool = False,
+    ) -> Optional[NodeId]:
+        """Zwraca pierwszy krok (sąsiada) na najkrótszej ścieżce A* z `current_node` do `target_node`."""
+        if current_node == target_node:
+            return None
+        try:
+            path = routing_service.get_path(current_node, target_node, is_quad=is_quad)
+        except Exception:
+            if is_quad:
+                try:
+                    path = routing_service.get_path(current_node, target_node, is_quad=False)
+                except Exception:
+                    return None
+            else:
+                return None
+        if len(path) >= 2:
+            next_hop = path[1]
+            graph = getattr(routing_service, "graph", None)
+            if graph is not None and not graph.has_edge(current_node, next_hop):
+                return None
+            return next_hop
+        return None
+
 
 class TacticPipeline(AbstractSearchTactic):
     """
@@ -120,8 +202,20 @@ class TacticPipeline(AbstractSearchTactic):
         routing_service: AbstractRoutingService,
         rng: Optional[np.random.Generator] = None,
     ) -> Optional[NodeId]:
-        """Deleguje wybór węzła do aktywnej fazy lub przechodzi do kolejnego etapu po wyczerpaniu bieżącego."""
-        raise NotImplementedError("Szablon metody TacticPipeline.choose_next_node do implementacji w Fazie 5.")
+        """Deleguje wybór węzła bezpośrednio do aktywnej fazy (bez podwójnego BFS) i przechodzi dalej przy `None`."""
+        while self._active_index < len(self._stages):
+            stage = self._stages[self._active_index]
+            chosen = stage.choose_next_node(
+                group_id=group_id,
+                current_node=current_node,
+                context=context,
+                routing_service=routing_service,
+                rng=rng,
+            )
+            if chosen is not None:
+                return chosen
+            self._active_index += 1
+        return None
 
     def is_exhausted(
         self,
@@ -129,5 +223,8 @@ class TacticPipeline(AbstractSearchTactic):
         context: SearchOperationContext,
         routing_service: AbstractRoutingService,
     ) -> bool:
-        """Zwraca `True` po wyczerpaniu wszystkich etapów w potoku."""
-        raise NotImplementedError("Szablon metody TacticPipeline.is_exhausted do implementacji w Fazie 5.")
+        """Zwraca `True`, gdy wszystkie pozostałe etapy potoku zgłosiły wyczerpanie obszaru."""
+        for idx in range(self._active_index, len(self._stages)):
+            if not self._stages[idx].is_exhausted(current_node, context, routing_service):
+                return False
+        return True
