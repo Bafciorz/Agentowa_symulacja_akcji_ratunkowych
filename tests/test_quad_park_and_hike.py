@@ -136,7 +136,7 @@ def test_simpy_park_and_hike_full_roundtrip_parks_and_recovers_quad():
 
     r1 = Rescuer(env, "GOPR_1", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
     r2 = Rescuer(env, "GOPR_2", routing_service=routing, speed_factor=1.0, base=base, quad_speed_factor=2.6)
-    dispatcher = Dispatcher(env, [r1, r2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+    dispatcher = Dispatcher(env, [r1, r2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
 
     inc = Incident(
         "W_PARK_HIKE",
@@ -187,7 +187,7 @@ def test_dispatcher_prefers_base_with_quad_in_group_mode_and_preserves_mixed_per
     f1 = Rescuer(env, "F1", routing_service=routing, base=base_foot)
     f2 = Rescuer(env, "F2", routing_service=routing, base=base_foot)
 
-    disp = Dispatcher(env, [q1, q2, f1, f2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+    disp = Dispatcher(env, [q1, q2, f1, f2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
     eta_quad_group = PatrolGroup("P_Q", [q1, q2]).estimate_eta("Hala_Dluga")
     eta_foot_group = PatrolGroup("P_F", [f1, f2]).estimate_eta("Hala_Dluga")
     assert eta_quad_group < eta_foot_group
@@ -200,7 +200,7 @@ def test_dispatcher_prefers_base_with_quad_in_group_mode_and_preserves_mixed_per
     env2 = simpy.Environment()
     r_perm = Rescuer(env2, "PERM", base_node="Schronisko_Turbacz", routing_service=routing, has_permanent_quad=True)
     r_foot = Rescuer(env2, "FOOT", base_node="Schronisko_Turbacz", routing_service=routing, has_permanent_quad=False)
-    disp2 = Dispatcher(env2, [r_perm, r_foot], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+    disp2 = Dispatcher(env2, [r_perm, r_foot], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
     inc2 = Incident("W_MIX", target_node="Hala_Dluga", priority=Priority.LOW, incident_type="MINOR_INJURY", rescue_duration=5.0)
     disp2.handle_incident(inc2)
     env2.run(until=1.0)

@@ -276,7 +276,7 @@ def test_simpy_search_shift_handover_on_low_energy_preserves_blackboard():
     b1 = Rescuer(env, "B1", routing_service=routing, base=base_b)
     b2 = Rescuer(env, "B2", routing_service=routing, base=base_b)
 
-    disp = Dispatcher(env, [a1, a2, b1, b2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+    disp = Dispatcher(env, [a1, a2, b1, b2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
 
     # Umieszczamy zaginionego daleko (Kudlon), by Zespół A nie znalazł go w samym LKP (Hala_Dluga)
     inc = Incident(

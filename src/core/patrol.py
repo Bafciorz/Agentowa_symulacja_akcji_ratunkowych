@@ -106,14 +106,14 @@ class PatrolPolicy:
         min_patrol_size: int = 2,
         search_team_size: int = 3,
         stretcher_team_size: int = 4,
-        disable_quads: bool = False,
+        disable_quads: bool = True,
     ) -> "PatrolPolicy":
         """
         Realistyczny profil operacyjny Grupy Podhalańskiej GOPR:
         - minimum dwójka ratownicza (zakaz wyjść solo),
         - Szybka Trójka Poszukiwawcza (STP, 3 osoby) na akcje SEARCH,
         - 4-osobowy zespół transportowy do noszy koszowych (HIGH),
-        - wspólny wymarsz ze stacji, wspólne tempo marszu i domyślnie aktywna mobilność quadów.
+        - wspólny wymarsz ze stacji i wspólne tempo marszu grupy (domyślnie bez quadów; ustaw `disable_quads=False` dla ATV).
         """
         return cls(
             min_patrol_size=min_patrol_size,
@@ -130,7 +130,7 @@ class PatrolPolicy:
     def gopr_pairs(
         cls,
         min_patrol_size: int = 2,
-        disable_quads: bool = False,
+        disable_quads: bool = True,
     ) -> "PatrolPolicy":
         """
         Kompaktowy profil dwójek ratowniczych (każda akcja min. 2 osoby, w tym SEARCH i HIGH),

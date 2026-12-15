@@ -40,7 +40,7 @@ class Dispatcher:
         self.eligibility_evaluator: AbstractDispatchEligibilityEvaluator = (
             eligibility_evaluator or DispatchEligibilityEvaluator()
         )
-        self.weather: Optional[WeatherConditions] = getattr(routing_service, "weather", None)
+        self._weather_override: Optional[WeatherConditions] = None
 
         if patrol_policy is not None:
             self.patrol_policy = patrol_policy
@@ -65,6 +65,17 @@ class Dispatcher:
     def _log(self, message: str) -> None:
         if self.verbose:
             print(message)
+
+    @property
+    def weather(self) -> Optional[WeatherConditions]:
+        """Dynamicznie odczytuje bieżącą pogodę z `routing_service` (lub jawnego nadpisania)."""
+        if self._weather_override is not None:
+            return self._weather_override
+        return getattr(self.routing_service, "weather", None)
+
+    @weather.setter
+    def weather(self, value: Optional[WeatherConditions]) -> None:
+        self._weather_override = value
 
     def _next_group_id(self) -> str:
         self._group_counter += 1
@@ -547,7 +558,12 @@ class Dispatcher:
         incident: Incident,
         mobilization_delay: Optional[float] = None,
     ):
-        if rescuer.state == RescuerState.RETURNING and rescuer.process and rescuer.process.is_alive:
+        if (
+            rescuer.state == RescuerState.RETURNING
+            and rescuer.process
+            and rescuer.process.is_alive
+            and rescuer.process is not self.env.active_process
+        ):
             rescuer.process.interrupt(f"Przekierowanie z powrotu do {incident.incident_id}")
             rescuer.assign_incident(incident, mobilization_delay=mobilization_delay)
         else:
