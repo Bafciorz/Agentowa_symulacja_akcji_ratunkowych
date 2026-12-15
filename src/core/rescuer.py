@@ -49,6 +49,8 @@ if TYPE_CHECKING:
     from src.core.base import RescueBase
     from src.core.patrol import PatrolGroup
 
+DEFAULT_VOLUNTEER_MOBILIZATION_MIN: float = 5.0
+
 
 class RescuerState(enum.Enum):
     IDLE = "IDLE"  # czeka w bazie na wezwanie
@@ -456,7 +458,7 @@ class Rescuer:
         if self.state == RescuerState.MOBILIZING:
             mob_delay = max(mob_delay, self._remaining_mobilization)
         elif self.is_volunteer and self.state == RescuerState.IDLE and self.current_node == self.base_node:
-            mob_delay = max(mob_delay, 5.0)
+            mob_delay = max(mob_delay, DEFAULT_VOLUNTEER_MOBILIZATION_MIN)
 
         weather = self._get_weather()
         can_take_garage_quad = (
@@ -783,7 +785,7 @@ class Rescuer:
                 mob_delay = (
                     self._forced_mobilization_delay
                     if self._forced_mobilization_delay is not None
-                    else (5.0 if self.is_volunteer else 0.0)
+                    else (DEFAULT_VOLUNTEER_MOBILIZATION_MIN if self.is_volunteer else 0.0)
                 )
                 self._forced_mobilization_delay = None
                 if mob_delay > 1e-9:
@@ -817,11 +819,33 @@ class Rescuer:
             while self.current_incident is not None:
                 incident = self.current_incident
                 self.state = RescuerState.EN_ROUTE
+                en_route_target = incident.target_node
+                if (
+                    str(incident.incident_type).upper() == "SEARCH"
+                    and incident.search_context is not None
+                    and incident.search_context.is_lpb_resolved
+                    and incident.target_node in incident.search_context.visited_nodes
+                    and incident.search_context.poa_model is not None
+                ):
+                    # Kolejna zmiana WiSAR po przeszukaniu LKP udaje się bezpośrednio do nieodwiedzonego
+                    # sektora o najwyższym prawdopodobieństwie POA zamiast powtarzać marsz do LKP.
+                    grp_key = self.patrol_group.group_id if self.patrol_group is not None else self.agent_id
+                    for cand_node, poa in incident.search_context.poa_model.top_candidate_nodes(limit=12):
+                        if (
+                            poa > 0.0
+                            and cand_node not in incident.search_context.visited_nodes
+                            and not any(
+                                g != grp_key and n == cand_node
+                                for g, n in incident.search_context.claimed_targets.items()
+                            )
+                        ):
+                            en_route_target = cand_node
+                            break
                 self._log(
                     f"[{self.env.now:.1f} min] {self.agent_id}: Wyrusza do wypadku {incident.incident_id} "
-                    f"(węzeł {incident.target_node})..."
+                    f"(węzeł {en_route_target})..."
                 )
-                reached_target = yield from self._travel_to(incident.target_node, allow_quad=True)
+                reached_target = yield from self._travel_to(en_route_target, allow_quad=True)
                 if not reached_target:
                     # Marsz przerwany przez dyspozytora (Triage) -> sprawdzamy nowy cel
                     continue
@@ -869,7 +893,17 @@ class Rescuer:
                 if self.current_node == self.base_node and self._mid_edge is None:
                     self._return_base_equipment()
 
-                if self.dispatcher:
+                # Patrol z zaparkowanym quadem w terenie po powrocie ewakuacyjnym do bazy macierzystej
+                # musi najpierw wspólnie odebrać pojazd w fazie RETURNING (nie miesza się z pulą IDLE bazy!).
+                qc_after_evac = self.active_quad_controller
+                must_recover_quad_first = bool(
+                    self.current_node == self.base_node
+                    and self._mid_edge is None
+                    and qc_after_evac is not None
+                    and qc_after_evac.parked_at_node is not None
+                )
+
+                if self.dispatcher and not must_recover_quad_first:
                     # Synchronizacja wieloosobowej grupy w tym samym tiku env.now przed zgłoszeniem do dyspozytora
                     if self.patrol_group is not None and len(self.patrol_group.members) > 1:
                         self.state = (
@@ -1230,85 +1264,12 @@ class Rescuer:
                 break
 
             # 2. Kontrola bezpiecznej rezerwy energetycznej na powrót do bazy (*shift handover*)
-            #    Uwzględnia, czy `next_node` zbliża patrol do bazy (krok powrotny jest energetycznie bezkosztowy)
-            #    oraz gwarantuje min. 1 krok postępu świeżemu patrolowi w odległym LKP (brak pętli ping-pong).
-            if group is not None:
-                can_continue = group.all_members_can_return_safely(
-                    now_min=float(self.env.now),
-                    energy_estimator=self.energy_estimator,
-                    routing_service=self.routing_service,
-                    weather=weather,
-                )
-            else:
-                qc = self.active_quad_controller
-                foot_speed = max(
-                    0.1,
-                    self.foot_speed_factor * self.energy_tracker.speed_fatigue_modifier(float(self.env.now)),
-                )
-                ret_kj = self.energy_estimator.estimate_return_to_base_kj(
-                    current_node=self.current_node,
-                    home_base_node=self.base_node,
-                    routing_service=self.routing_service,
-                    foot_speed_factor=foot_speed,
-                    total_load_kg=self._current_total_load_kg(),
-                    parked_quad_node=(qc.parked_at_node if qc is not None else None),
-                    is_currently_mounted=self.is_using_quad,
-                    quad_speed_factor=float(self.quad_speed_factor),
-                    weather=weather,
-                )
-                can_continue = self.energy_tracker.can_afford_kj(float(self.env.now), ret_kj)
-
-            if not can_continue:
-                # Jeśli proponowany krok leży na trasie powrotnej (nie zwiększa łącznego kosztu powrotu)
-                # lub świeży patrol dopiero dotarł do bardzo odległego LKP (step_index == 0, E > 20%),
-                # wykonujemy krok zamiast natychmiastowego aborcji z zerowym postępem.
-                qc_chk = self.active_quad_controller
-                foot_spd_chk = max(
-                    0.1,
-                    self.foot_speed_factor * self.energy_tracker.speed_fatigue_modifier(float(self.env.now)),
-                )
-                ret_from_curr = self.energy_estimator.estimate_return_to_base_kj(
-                    current_node=self.current_node,
-                    home_base_node=self.base_node,
-                    routing_service=self.routing_service,
-                    foot_speed_factor=foot_spd_chk,
-                    total_load_kg=self._current_total_load_kg(),
-                    parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
-                    is_currently_mounted=self.is_using_quad,
-                    quad_speed_factor=float(self.quad_speed_factor),
-                    weather=weather,
-                )
-                ret_from_next = self.energy_estimator.estimate_return_to_base_kj(
-                    current_node=next_node,
-                    home_base_node=self.base_node,
-                    routing_service=self.routing_service,
-                    foot_speed_factor=foot_spd_chk,
-                    total_load_kg=self._current_total_load_kg(),
-                    parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
-                    is_currently_mounted=self.is_using_quad,
-                    quad_speed_factor=float(self.quad_speed_factor),
-                    weather=weather,
-                )
-                step_t_est = self.routing_service.get_edge_travel_time(
-                    self.current_node, next_node, speed_factor=foot_spd_chk, weather=weather, is_quad=False
-                )
-                step_kj_est = self.energy_estimator.calculate_edge_traversal_kj(
-                    self.current_node,
-                    next_node,
-                    step_t_est,
-                    self.routing_service,
-                    total_load_kg=self._current_total_load_kg(),
-                    is_quad_mounted=False,
-                    weather=weather,
-                )
-                step_is_homeward = (step_kj_est + ret_from_next) <= (ret_from_curr * 1.05 + 1.0)
-                members_to_check = group.members if group is not None else [self]
-                fresh_first_step = step_index == 0 and all(
-                    m.energy_tracker is None or m.energy_tracker.energy_ratio(float(self.env.now)) > 0.20
-                    for m in members_to_check
-                )
-                if step_is_homeward or fresh_first_step:
-                    can_continue = True
+            can_continue = self._can_continue_search_step(
+                next_node=next_node,
+                group=group,
+                step_index=step_index,
+                weather=weather,
+            )
 
             if not can_continue:
                 if coordinator is not None:
@@ -1464,6 +1425,100 @@ class Rescuer:
                 self.dispatcher.pending_incidents.append(incident)
                 self.dispatcher.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
         return bool(found_now and context.finder_group_id == group_id)
+
+    def _can_continue_search_step(
+        self,
+        next_node: Any,
+        group: Optional["PatrolGroup"],
+        step_index: int,
+        weather: Optional[WeatherConditions],
+    ) -> bool:
+        """
+        Ocenia, czy patrol (lub ratownik solo) ma bezpieczną rezerwę energetyczną na wykonanie kolejnego
+        kroku poszukiwań w kierunku `next_node`, dopuszczając:
+        - ścisły krok powrotny zbliżający do bazy (`ret_from_next < ret_from_curr` bez narzutu energii),
+        - co najmniej 1 krok postępu świeżemu patrolowi w bardzo odległym LKP (`step_index == 0`, `E > 20%`).
+        """
+        now_min = float(self.env.now)
+        if group is not None:
+            if group.all_members_can_return_safely(
+                now_min=now_min,
+                energy_estimator=self.energy_estimator,
+                routing_service=self.routing_service,
+                weather=weather,
+            ):
+                return True
+        else:
+            qc = self.active_quad_controller
+            foot_speed = max(
+                0.1,
+                self.foot_speed_factor * self.energy_tracker.speed_fatigue_modifier(now_min),
+            )
+            ret_kj = self.energy_estimator.estimate_return_to_base_kj(
+                current_node=self.current_node,
+                home_base_node=self.base_node,
+                routing_service=self.routing_service,
+                foot_speed_factor=foot_speed,
+                total_load_kg=self._current_total_load_kg(),
+                parked_quad_node=(qc.parked_at_node if qc is not None else None),
+                is_currently_mounted=self.is_using_quad,
+                quad_speed_factor=float(self.quad_speed_factor),
+                weather=weather,
+            )
+            if self.energy_tracker.can_afford_kj(now_min, ret_kj):
+                return True
+
+        qc_chk = self.active_quad_controller
+        foot_spd_chk = max(
+            0.1,
+            self.foot_speed_factor * self.energy_tracker.speed_fatigue_modifier(now_min),
+        )
+        load_kg = self._current_total_load_kg()
+        ret_from_curr = self.energy_estimator.estimate_return_to_base_kj(
+            current_node=self.current_node,
+            home_base_node=self.base_node,
+            routing_service=self.routing_service,
+            foot_speed_factor=foot_spd_chk,
+            total_load_kg=load_kg,
+            parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
+            is_currently_mounted=self.is_using_quad,
+            quad_speed_factor=float(self.quad_speed_factor),
+            weather=weather,
+        )
+        ret_from_next = self.energy_estimator.estimate_return_to_base_kj(
+            current_node=next_node,
+            home_base_node=self.base_node,
+            routing_service=self.routing_service,
+            foot_speed_factor=foot_spd_chk,
+            total_load_kg=load_kg,
+            parked_quad_node=(qc_chk.parked_at_node if qc_chk is not None else None),
+            is_currently_mounted=self.is_using_quad,
+            quad_speed_factor=float(self.quad_speed_factor),
+            weather=weather,
+        )
+        step_t_est = self.routing_service.get_edge_travel_time(
+            self.current_node, next_node, speed_factor=foot_spd_chk, weather=weather, is_quad=False
+        )
+        step_kj_est = self.energy_estimator.calculate_edge_traversal_kj(
+            self.current_node,
+            next_node,
+            step_t_est,
+            self.routing_service,
+            total_load_kg=load_kg,
+            is_quad_mounted=False,
+            weather=weather,
+        )
+        # Warunek ścisłego zbliżenia do bazy (`ret_from_next < ret_from_curr`) wyklucza krążenie bokiem na DEM
+        step_is_homeward = (
+            ret_from_next < ret_from_curr
+            and (step_kj_est + ret_from_next) <= (ret_from_curr * 1.05 + 1.0)
+        )
+        members_to_check = group.members if group is not None else [self]
+        fresh_first_step = step_index == 0 and all(
+            m.energy_tracker is None or m.energy_tracker.energy_ratio(now_min) > 0.20
+            for m in members_to_check
+        )
+        return step_is_homeward or fresh_first_step
 
     def _execute_evacuation_phase(self, incident: Incident) -> Generator[Timeout, Any, bool]:
         """

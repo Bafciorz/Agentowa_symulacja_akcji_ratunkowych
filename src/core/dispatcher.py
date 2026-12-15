@@ -14,7 +14,7 @@ from src.core.incident import Incident, Priority
 from src.core.mobility.quad_controller import QuadMobilityController
 from src.core.mobility.quad_interface import QuadGaragePolicyConfig
 from src.core.patrol import PatrolGroup, PatrolPolicy
-from src.core.rescuer import Rescuer, RescuerState
+from src.core.rescuer import DEFAULT_VOLUNTEER_MOBILIZATION_MIN, Rescuer, RescuerState
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
 
@@ -81,9 +81,24 @@ class Dispatcher:
         self._group_counter += 1
         return f"PATROL_{self._group_counter:03d}"
 
-    def _location_key(self, rescuer: Rescuer) -> Tuple[Any, Any]:
-        """Klucz bieżącego położenia pozwalający parować ratowników stojących w tej samej bazie/miejscu."""
-        return (rescuer.current_node, rescuer._mid_edge)
+    def _location_key(self, rescuer: Rescuer) -> Tuple[Any, ...]:
+        """
+        Klucz bieżącego położenia rozdzielający stacje bazowe (`RescueBase`) od patroli terenowych:
+        - ratownicy w bazie macierzystej (bez `_mid_edge` i bez zaparkowanego quada w terenie)
+          grupują się per `(base_node, id(base))`, więc dwie bazy w tym samym węźle (np. Stare Wierchy i CSR Rabka)
+          oraz przechodzące patrole nie mieszają się w jednym klastrze,
+        - ratownicy w terenie grupują się per `(current_node, _mid_edge, group_id)`.
+        """
+        qc = getattr(rescuer, "active_quad_controller", None)
+        has_parked_quad = qc is not None and qc.parked_at_node is not None
+        if (
+            rescuer.current_node == rescuer.base_node
+            and rescuer._mid_edge is None
+            and not has_parked_quad
+        ):
+            return ("BASE", rescuer.current_node, id(rescuer.base))
+        grp_id = rescuer.patrol_group.group_id if rescuer.patrol_group is not None else None
+        return ("FIELD", rescuer.current_node, rescuer._mid_edge, grp_id)
 
     def _estimate_rescuer_eta(
         self,
@@ -100,35 +115,14 @@ class Dispatcher:
             )
         return self.routing_service.get_travel_time(rescuer.current_node, target_node, rescuer.speed_factor)
 
-    def _estimate_group_eta(self, members: List[Rescuer], target_node: Any) -> float:
-        """Szacuje rzeczywisty czas dotarcia zwartej grupy (wspólne tempo + wspólna zbiórka w bazie)."""
-        if not members:
-            return float("inf")
-
-        group_speed = (
-            min(float(r.speed_factor) for r in members)
-            if self.patrol_policy.sync_group_speed
-            else None
-        )
-        group_mob = self._compute_group_mobilization(members) if self.patrol_policy.sync_group_departure else 0.0
-        return max(
-            self._estimate_rescuer_eta(
-                r,
-                target_node,
-                speed_override=group_speed,
-                extra_mob_delay=group_mob,
-            )
-            for r in members
-        )
-
     def _compute_group_mobilization(self, members: List[Rescuer]) -> float:
-        """Wylicza czas wspólnej zbiórki patrolu w bazie (5 min jeśli w grupie jest wolny ochotnik w bazie)."""
+        """Wylicza czas wspólnej zbiórki patrolu w bazie (`DEFAULT_VOLUNTEER_MOBILIZATION_MIN` dla ochotnika)."""
         delays = []
         for r in members:
             if r.state == RescuerState.MOBILIZING:
                 delays.append(r._remaining_mobilization)
             elif r.is_volunteer and r.state == RescuerState.IDLE and r.current_node == r.base_node and r._mid_edge is None:
-                delays.append(5.0)
+                delays.append(DEFAULT_VOLUNTEER_MOBILIZATION_MIN)
             else:
                 delays.append(0.0)
         return max(delays, default=0.0)
@@ -218,14 +212,18 @@ class Dispatcher:
 
     def _is_unit_at_home_base(self, unit: Sequence[Rescuer]) -> bool:
         """
-        Sprawdza, czy wszyscy członkowie kandydującego zespołu stoją fizycznie w macierzystej bazie
-        (stan `IDLE` lub kończące `RETURNING` w tym samym tiku `env.now` bez incydentu i bez `_mid_edge`).
+        Sprawdza, czy wszyscy członkowie kandydującego zespołu stoją fizycznie w swojej macierzystej bazie
+        (bez incydentu, bez `_mid_edge` oraz bez zaparkowanego quada pozostałego jeszcze w terenie).
         """
         return bool(unit) and all(
             r.state in (RescuerState.IDLE, RescuerState.RETURNING)
             and r.current_incident is None
             and r.current_node == r.base_node
             and r._mid_edge is None
+            and (
+                getattr(r, "active_quad_controller", None) is None
+                or r.active_quad_controller.parked_at_node is None
+            )
             for r in unit
         )
 
@@ -588,12 +586,6 @@ class Dispatcher:
         else:
             if incident in self.pending_incidents:
                 self.pending_incidents.remove(incident)
-
-    def _find_fastest_rescuer(self, candidates: List[Rescuer], target_node) -> Rescuer:
-        return min(
-            candidates,
-            key=lambda r: self._estimate_rescuer_eta(r, target_node)
-        )
 
     def _dispatch_rescuer(
         self,

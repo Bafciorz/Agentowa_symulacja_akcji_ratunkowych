@@ -255,7 +255,7 @@ class PatrolGroup:
         - współdzielonego stanu quada (`quad_controller` lub wolnych quadów w garażu bazy dla całej grupy)
           wraz z wariantem Park & Hike (`QuadRoutePlanner`).
         """
-        from src.core.rescuer import RescuerState
+        from src.core.rescuer import DEFAULT_VOLUNTEER_MOBILIZATION_MIN, RescuerState
 
         if not self.members:
             return float("inf")
@@ -272,7 +272,7 @@ class PatrolGroup:
                     and r.current_node == r.base_node
                     and r._mid_edge is None
                 ):
-                    delays.append(5.0)
+                    delays.append(DEFAULT_VOLUNTEER_MOBILIZATION_MIN)
                 else:
                     delays.append(0.0)
             mob_delay = max(delays, default=0.0)

@@ -288,3 +288,43 @@ def test_exhausted_rescuer_in_base_does_not_poison_rested_colleagues():
     assert tired.state == RescuerState.IDLE
     env.run(until=40.0)
     assert inc.is_resolved is True
+
+
+def test_location_key_isolates_co_located_bases_and_passing_field_patrols():
+    """
+    Regresja MEDIUM #2: dwie różne stacje przypięte do tego samego węzła (np. Stare_Wierchy i CSR_Rabka)
+    oraz przechodzący przez ten węzeł patrol RETURNING z innej bazy muszą tworzyć rozłączne klastry,
+    aby baza z quadem i AED nie traciła swojej ETA ani widoczności w `_find_best_equipped_base_unit`.
+    """
+    from src.routing import GorceTrailRoutingService
+
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+    b_stare = RescueBase("Stare_Wierchy", "Stare Wierchy", 49.5600, 20.0240, node_id="Stare_Wierchy", professionals=2, quads=1, aed_units=1)
+    b_rabka = RescueBase("CSR_Rabka", "CSR Rabka", 49.6100, 19.9600, node_id="Stare_Wierchy", professionals=2, quads=0, aed_units=0)
+    b_turb = RescueBase("Schronisko_Turbacz", "Turbacz", 49.5428, 20.1116, node_id="Schronisko_Turbacz", professionals=2, quads=0, aed_units=0)
+    for b in (b_stare, b_rabka, b_turb):
+        b.reset_runtime_resources(env)
+
+    s1 = Rescuer(env, "S1", routing_service=routing, base=b_stare)
+    s2 = Rescuer(env, "S2", routing_service=routing, base=b_stare)
+    c1 = Rescuer(env, "C1", routing_service=routing, base=b_rabka)
+    c2 = Rescuer(env, "C2", routing_service=routing, base=b_rabka)
+    t1 = Rescuer(env, "T1", routing_service=routing, base=b_turb)
+    t2 = Rescuer(env, "T2", routing_service=routing, base=b_turb)
+    t1.current_node = "Stare_Wierchy"
+    t1.state = RescuerState.RETURNING
+    t2.current_node = "Stare_Wierchy"
+    t2.state = RescuerState.RETURNING
+
+    disp = Dispatcher(env, [s1, s2, c1, c2, t1, t2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
+    inc_crit = Incident("W_CRIT_ISO", target_node="Obidowiec", priority=Priority.CRITICAL, incident_type="CRITICAL_CARDIAC", rescue_duration=5.0)
+
+    evaluated = disp._evaluate_candidate_clusters([s1, s2, c1, c2, t1, t2], inc_crit)
+    assert len(evaluated) == 3  # osobne klastry: Stare_Wierchy, CSR_Rabka oraz przechodzący patrol z Turbacza!
+
+    best_eta, best_unit = disp._find_best_equipped_base_unit([c for c, _ in evaluated], inc_crit, min_size=2)
+    assert best_unit is not None and {r.agent_id for r in best_unit} == {"S1", "S2"}
+    assert best_eta is not None and best_eta == pytest.approx(disp._estimate_cluster_eta([s1, s2], "Obidowiec"))
+    # ETA z quadem w Stare_Wierchy wyraźnie krótsze niż piesze z CSR_Rabka
+    assert best_eta < disp._estimate_cluster_eta([c1, c2], "Obidowiec") * 0.60

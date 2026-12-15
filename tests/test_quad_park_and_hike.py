@@ -247,3 +247,46 @@ def test_park_and_hike_recovers_quad_even_after_foot_evacuation_to_home_base():
     assert r1.state == RescuerState.IDLE and r2.state == RescuerState.IDLE
     assert base.available_quads == 1
     assert base.available_stretchers == 1
+
+
+def test_park_and_hike_home_evacuation_does_not_split_patrol_before_quad_recovery():
+    """
+    Regresja HIGH #1: gdy patrol (R1, R2) po Park & Hike ewakuuje poszkodowanego pieszo prosto do własnej
+    bazy (z quadem zaparkowanym w Kudłoniu), a w bazie czeka R3 i zgłoszenie W2 w kolejce, dyspozytor
+    nie rozrywa patrolu ani nie wysyła R2 samotnie po quada — najpierw razem odbierają pojazd!
+    """
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+    base = RescueBase(
+        "Schronisko_Turbacz", "Turbacz", 49.5428, 20.1116,
+        node_id="Schronisko_Turbacz", professionals=3, quads=1, stretchers=1, has_ambulance_access=True,
+    )
+    base.reset_runtime_resources(env)
+    r1 = Rescuer(env, "R1", routing_service=routing, base=base, quad_speed_factor=2.6)
+    r2 = Rescuer(env, "R2", routing_service=routing, base=base, quad_speed_factor=2.6)
+    r3 = Rescuer(env, "R3", routing_service=routing, base=base, quad_speed_factor=2.6)
+    disp = Dispatcher(env, [r1, r2, r3], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs(disable_quads=False))
+
+    inc1 = Incident("W1_PH", target_node="Dolina_Kamienicy_Wiatrolomy", priority=Priority.HIGH, incident_type="MAJOR_TRAUMA", rescue_duration=5.0)
+    inc2 = Incident("W2_WAIT", target_node="Hala_Dluga", priority=Priority.LOW, incident_type="MINOR_INJURY", rescue_duration=5.0)
+
+    def scenario():
+        disp.handle_incident(inc1)
+        yield env.timeout(10.0)
+        disp.handle_incident(inc2)
+        assert inc2 in disp.pending_incidents
+
+    env.process(scenario())
+    # Obserwujemy moment zakończenia ewakuacji W1: R1 i R2 muszą wspólnie iść po quada, bez rozbicia na [R3, R1]!
+    while not inc1.is_evacuated and env.now < 500.0:
+        env.step()
+    env.run(until=env.now + 1.0)
+    assert r1.patrol_group is r2.patrol_group
+    assert r1.state == RescuerState.RETURNING and r2.state == RescuerState.RETURNING
+    assert inc2 in disp.pending_incidents  # jeszcze nie podjęte przed odbiorem quada
+
+    env.run(until=900.0)
+    assert inc1.is_resolved is True and inc2.is_resolved is True
+    assert base.available_quads == 1
+    assert base.available_stretchers == 1
+    assert all(r.state == RescuerState.IDLE for r in (r1, r2, r3))

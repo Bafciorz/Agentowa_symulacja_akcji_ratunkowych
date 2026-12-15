@@ -413,3 +413,36 @@ def test_search_manager_reuses_lpb_simulator_and_respects_configurable_poa_sampl
     assert call_count == 1 + cfg.poa_num_samples
     assert ctx.poa_model is not None
     assert sum(ctx.poa_model._poa_map.values()) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_step_is_homeward_rejects_sideways_step_away_from_base_on_dem_grid():
+    """
+    Regresja MEDIUM #3: na gęstej siatce DEM (krawędzie 100 m) wyczerpany patrol w `SEARCHING`
+    nie może uznać kroku oddalającego od bazy (`ret_from_next >= ret_from_curr`) za powrotny,
+    natomiast prawdziwy krok ku bazie (`ret_from_next < ret_from_curr`) jest dopuszczony.
+    """
+    from src.routing.rescuer.terrain_routing import TerrainRoutingService
+
+    G = nx.DiGraph()
+    for x in range(22):
+        for y in range(2):
+            G.add_node((x, y), x_metric=float(x * 100.0), y_metric=float(y * 100.0), z=1000.0 - x * 20.0, on_path=False, eta_roughness=1.5)
+    for x in range(22):
+        for y in range(2):
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx_, ny_ = x + dx, y + dy
+                if 0 <= nx_ < 22 and 0 <= ny_ < 2:
+                    G.add_edge((x, y), (nx_, ny_), distance_2d=100.0, elevation_change=G.nodes[(nx_, ny_)]["z"] - G.nodes[(x, y)]["z"], on_path=False, eta_roughness=1.5)
+
+    routing = TerrainRoutingService(G)
+    routing.precompute_all_edges()
+    env = simpy.Environment()
+    low_tracker = RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.10)
+    low_tracker.mark_active_departure(0.0)
+    r = Rescuer(env, "R_DEM", base_node=(0, 0), routing_service=routing, energy_tracker=low_tracker)
+    r.current_node = (20, 0)
+
+    # Krok w bok (20, 0) -> (20, 1) oddala od bazy -> odrzucony (czas na shift handover!)
+    assert r._can_continue_search_step((20, 1), group=None, step_index=3, weather=None) is False
+    # Krok ku bazie (20, 0) -> (19, 0) ściśle zmniejsza koszt powrotu -> dozwolony!
+    assert r._can_continue_search_step((19, 0), group=None, step_index=3, weather=None) is True
