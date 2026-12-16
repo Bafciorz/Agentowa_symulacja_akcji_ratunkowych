@@ -31,6 +31,7 @@ from src.routing.routing_interface import AbstractRoutingService
 from src.routing.gorce_trails_network import GorceTrailRoutingService, GORCE_TRAIL_NODES
 from src.routing.weather_conditions import WeatherConditions
 from src.sar.coordination.lost_person_spec import ISRIDLostPersonProfileSampler, LostPersonSpec
+from src.sar.search_manager import SearchManager
 
 
 # ==============================================================================
@@ -314,6 +315,14 @@ class SimulationResults:
     p95_critical_response_time: float = 0.0
     total_fixed_cost: float = 0.0
 
+    # Metryki modułów WiSAR (SEARCH) oraz ewakuacji do punktu przekazania PRM (EVACUATING)
+    search_total_count: int = 0
+    search_found_count: int = 0
+    mean_search_response_time: float = 0.0
+    mean_search_duration: float = 0.0
+    evacuated_count: int = 0
+    mean_evacuation_time: float = 0.0
+
     def compute_fitness(
         self,
         w_critical: float = 1.5,
@@ -352,6 +361,12 @@ class SimulationResults:
             "p95_response_time_min": self.p95_response_time,
             "p95_critical_response_time_min": self.p95_critical_response_time,
             "total_fixed_cost": self.total_fixed_cost,
+            "search_total_count": self.search_total_count,
+            "search_found_count": self.search_found_count,
+            "mean_search_response_time_min": self.mean_search_response_time,
+            "mean_search_duration_min": self.mean_search_duration,
+            "evacuated_count": self.evacuated_count,
+            "mean_evacuation_time_min": self.mean_evacuation_time,
             "fitness_score_J": self.compute_fitness()
         }
 
@@ -372,6 +387,7 @@ def _spawn_rescuers_for_rescue_base(
     quad_speed_factor: float,
     volunteer_speed_factor: float = 1.05,
     verbose: bool = False,
+    search_manager: Optional[SearchManager] = None,
 ) -> tuple[int, float]:
     """
     Przypina obiekt RescueBase do aktualnego grafu (jeśli node_id brakuje lub pochodzi z innego grafu),
@@ -408,6 +424,7 @@ def _spawn_rescuers_for_rescue_base(
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
                 verbose=verbose,
+                search_manager=search_manager,
             )
         )
         rescuer_counter += 1
@@ -424,6 +441,7 @@ def _spawn_rescuers_for_rescue_base(
                 base=base_obj,
                 quad_speed_factor=quad_speed_factor,
                 verbose=verbose,
+                search_manager=search_manager,
             )
         )
         rescuer_counter += 1
@@ -444,6 +462,7 @@ def _spawn_rescuers_for_rescue_base(
                     base=base_obj,
                     quad_speed_factor=quad_speed_factor,
                     verbose=verbose,
+                    search_manager=search_manager,
                 )
             )
             rescuer_counter += 1
@@ -545,6 +564,9 @@ def run_simulation_evaluation(
         routing = GorceTrailRoutingService(default_weather=resolved_weather)
 
     # 3. Elastyczne powoływanie ratowników (obsługa listy RescueBase oraz słownika BaseStaffing)
+    shared_search_manager = config.build_search_manager() if config is not None else SearchManager()
+    eligibility_evaluator = config.build_dispatch_eligibility_evaluator() if config is not None else None
+
     rescuers: List[Rescuer] = []
     rescuer_counter = 1
     total_fixed_cost = 0.0
@@ -564,6 +586,7 @@ def run_simulation_evaluation(
                 quad_speed_factor=resolved_quad_speed,
                 volunteer_speed_factor=resolved_volunteer_speed,
                 verbose=verbose,
+                search_manager=shared_search_manager,
             )
             total_fixed_cost += base_cost
     else:
@@ -580,6 +603,8 @@ def run_simulation_evaluation(
                     standard_speed_factor=resolved_standard_speed,
                     quad_speed_factor=resolved_quad_speed,
                     volunteer_speed_factor=resolved_volunteer_speed,
+                    verbose=verbose,
+                    search_manager=shared_search_manager,
                 )
                 total_fixed_cost += base_cost
                 continue
@@ -600,6 +625,7 @@ def run_simulation_evaluation(
                     speed_factor=resolved_standard_speed,
                     is_volunteer=False,
                     verbose=verbose,
+                    search_manager=shared_search_manager,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -614,6 +640,7 @@ def run_simulation_evaluation(
                     speed_factor=resolved_volunteer_speed,
                     is_volunteer=True,
                     verbose=verbose,
+                    search_manager=shared_search_manager,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -630,6 +657,7 @@ def run_simulation_evaluation(
                     has_permanent_quad=True,
                     is_volunteer=False,
                     verbose=verbose,
+                    search_manager=shared_search_manager,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -641,6 +669,7 @@ def run_simulation_evaluation(
         patrol_policy=resolved_patrol_policy,
         min_group_size=min_group_size,
         verbose=verbose,
+        eligibility_evaluator=eligibility_evaluator,
     )
 
     # 4. Proces wprowadzający zdarzenia na osi czasu DES
@@ -699,6 +728,24 @@ def run_simulation_evaluation(
     p95_resp = float(np.percentile(effective_times, 95)) if effective_times else 999.0
     p95_crit = float(np.percentile(effective_critical_times, 95)) if effective_critical_times else mean_resp
 
+    # Metryki poszukiwań WiSAR (SEARCH) oraz ewakuacji do punktu przekazania PRM (EVACUATING)
+    search_incidents = [inc for inc in incidents if str(inc.incident_type).upper() == "SEARCH"]
+    search_found = [inc for inc in search_incidents if inc.response_time is not None]
+    search_resp_times = [float(inc.response_time) for inc in search_found if inc.response_time is not None]
+    search_durations = [
+        max(0.0, float(inc.first_arrival_time) - float(inc.lkp_arrival_time))
+        for inc in search_found
+        if inc.first_arrival_time is not None and inc.lkp_arrival_time is not None
+    ]
+
+    evacuated_incidents = [
+        inc for inc in incidents if inc.is_evacuated and inc.evacuation_completed_time is not None
+    ]
+    evac_times = [
+        max(0.0, float(inc.evacuation_completed_time) - float(inc.created_at))
+        for inc in evacuated_incidents
+    ]
+
     return SimulationResults(
         allocation=normalized_allocation,
         total_incidents=len(incidents),
@@ -711,4 +758,10 @@ def run_simulation_evaluation(
         p95_response_time=round(p95_resp, 2),
         p95_critical_response_time=round(p95_crit, 2),
         total_fixed_cost=round(total_fixed_cost, 2),
+        search_total_count=len(search_incidents),
+        search_found_count=len(search_found),
+        mean_search_response_time=round(float(np.mean(search_resp_times)), 2) if search_resp_times else 0.0,
+        mean_search_duration=round(float(np.mean(search_durations)), 2) if search_durations else 0.0,
+        evacuated_count=len(evacuated_incidents),
+        mean_evacuation_time=round(float(np.mean(evac_times)), 2) if evac_times else 0.0,
     )
