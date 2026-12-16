@@ -212,3 +212,30 @@ def test_simulation_runner_verbose_mode_controls_stdout(capsys):
     run_simulation_evaluation(allocation=alloc, benchmark_incidents=incidents, verbose=True)
     captured_verbose = capsys.readouterr()
     assert "[DYSPOZYTOR]" in captured_verbose.out
+
+
+def test_simulation_results_reports_sar_and_evacuation_metrics():
+    """SimulationResults zlicza metryki poszukiwań WiSAR (SEARCH) oraz ewakuacji do PRM."""
+    from src.core import SimulationConfig
+
+    cfg = SimulationConfig.load_default()
+    dataset = BenchmarkDataset.generate(num_incidents=16, seed=42, peak_mean=40.0, config=cfg)
+    bases = cfg.build_status_quo_bases()
+
+    res = run_simulation_evaluation(
+        allocation=bases,
+        benchmark_incidents=dataset,
+        config=cfg,
+        weather_profile="summer",
+        patrol_profile="gopr_pairs",
+    )
+
+    summary = res.summary_dict()
+    assert res.search_total_count >= 1
+    assert res.search_found_count <= res.search_total_count
+    assert res.evacuated_count >= 1
+    assert res.mean_evacuation_time > 0.0
+    assert "search_found_count" in summary
+    assert "mean_search_response_time_min" in summary
+    assert "evacuated_count" in summary
+    assert "mean_evacuation_time_min" in summary

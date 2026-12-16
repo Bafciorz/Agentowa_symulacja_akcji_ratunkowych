@@ -129,6 +129,42 @@ def build_default_metrics(
             extractor=lambda res, _cfg: float(res.total_fixed_cost),
         ),
         MetricSpec(
+            key="search_found_rate",
+            label="Skuteczność poszukiwań",
+            unit="%",
+            extractor=lambda res, _cfg: round(
+                100.0 * float(res.search_found_count) / float(res.search_total_count), 4
+            )
+            if res.search_total_count > 0
+            else 100.0,
+            lower_is_better=False,
+        ),
+        MetricSpec(
+            key="mean_search_response_time",
+            label="Średni czas odnalezienia SEARCH",
+            unit="min",
+            extractor=lambda res, _cfg: float(res.mean_search_response_time),
+        ),
+        MetricSpec(
+            key="mean_search_duration",
+            label="Średni czas przeszukiwania od LKP",
+            unit="min",
+            extractor=lambda res, _cfg: float(res.mean_search_duration),
+        ),
+        MetricSpec(
+            key="evacuated_count",
+            label="Ukończone ewakuacje PRM",
+            unit="szt.",
+            extractor=lambda res, _cfg: float(res.evacuated_count),
+            lower_is_better=False,
+        ),
+        MetricSpec(
+            key="mean_evacuation_time",
+            label="Średni czas do przekazania PRM",
+            unit="min",
+            extractor=lambda res, _cfg: float(res.mean_evacuation_time),
+        ),
+        MetricSpec(
             key="fitness_J",
             label="Funkcja celu J",
             unit="pkt",

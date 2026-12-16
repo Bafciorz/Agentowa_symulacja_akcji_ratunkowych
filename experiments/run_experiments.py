@@ -3,10 +3,11 @@
 """
 Główny skrypt kampanii eksperymentalnej Monte Carlo GOPR (DES + ABM).
 
-Realizuje 3 porównania badawcze z PLAN_DOMKNIECIA_2_TYGODNIE.md:
+Realizuje 4 porównania badawcze (z PLAN_DOMKNIECIA_2_TYGODNIE.md + moduł quadów „Park & Hike”):
 1. `bases`: Status Quo GOPR vs Losowe bazy (w tym samym budżecie) vs Bazy zoptymalizowane (opcjonalny JSON Tomka).
 2. `bhp`: Wpływ zasady BHP chodzenia w patrolach (`solo_legacy` vs `gopr_pairs` vs `gopr_standard`).
 3. `weather`: Warunki letnie vs zimowe (`summer`, `summer_rain`, `winter`, `winter_blizzard`).
+4. `quads`: Pieszo (`gopr_standard`) vs Quady ATV „Park & Hike” (`gopr_standard_quads`) w lecie i zimie.
 
 Przykłady uruchomienia:
     # Szybki test na lekkim grafie (3 replikacje po 15 wypadków):
@@ -188,6 +189,68 @@ def build_weather_scenario(
     )
 
 
+def build_quads_scenario(
+    catalog: RescueBaseCatalog,
+    config: SimulationConfig,
+) -> ExperimentScenario:
+    """
+    Eksperyment 4: Wpływ quadów ATV („Park & Hike”, quad_capacity=2) względem modelu pieszego
+    w warunkach letnich i zimowych dla układu baz Status Quo.
+    """
+    foot_provider = StaticAllocationProvider(config.build_status_quo_bases(catalog=catalog))
+    quads_provider = StaticAllocationProvider(config.build_status_quo_quads_bases(catalog=catalog))
+
+    foot_profile = "gopr_standard" if "gopr_standard" in config.patrol_profiles else config.default_patrol_profile
+    quads_profile = (
+        "gopr_standard_quads"
+        if "gopr_standard_quads" in config.patrol_profiles
+        else foot_profile
+    )
+
+    summer_key = "summer" if "summer" in config.weather_profiles else config.default_weather_profile
+    winter_key = "winter" if "winter" in config.weather_profiles else config.default_weather_profile
+
+    variants: List[ExperimentVariant] = [
+        ExperimentVariant(
+            name="Pieszo (Lato)",
+            allocation_provider=foot_provider,
+            weather_profile=summer_key,
+            patrol_profile=foot_profile,
+            description="Status Quo bez quadów w warunkach letnich.",
+        ),
+        ExperimentVariant(
+            name="Quady Park&Hike (Lato)",
+            allocation_provider=quads_provider,
+            weather_profile=summer_key,
+            patrol_profile=quads_profile,
+            description="Status Quo z quadami ATV (Park & Hike, 2 os./quad) w lecie.",
+        ),
+        ExperimentVariant(
+            name="Pieszo (Zima)",
+            allocation_provider=foot_provider,
+            weather_profile=winter_key,
+            patrol_profile=foot_profile,
+            description="Status Quo bez quadów w warunkach zimowych (śnieg 25 cm).",
+        ),
+        ExperimentVariant(
+            name="Quady Park&Hike (Zima)",
+            allocation_provider=quads_provider,
+            weather_profile=winter_key,
+            patrol_profile=quads_profile,
+            description="Status Quo z quadami ATV (Park & Hike, 2 os./quad) w zimie.",
+        ),
+    ]
+
+    return ExperimentScenario(
+        scenario_id="exp4_quads_park_and_hike",
+        title="Eksperyment 4: Wpływ quadów ATV (Park & Hike) — Lato vs Zima",
+        description="Porównanie modelu pieszego i dwuetapowego dojazdu quadem (Park & Hike) w lecie i zimie.",
+        variants=variants,
+        plot_filename="exp4_quads_park_and_hike.png",
+        plot_metrics=("mean_response_time", "p95_critical_response_time", "fitness_J"),
+    )
+
+
 # ==============================================================================
 # GŁÓWNY ORKIESTRATOR KAMPANII (API PYTHONA + CLI)
 # ==============================================================================
@@ -229,7 +292,7 @@ def _resolve_routing_and_graph(
 
 def run_experiment_campaign(
     config: Optional[SimulationConfig] = None,
-    selected_experiments: Sequence[str] = ("bases", "bhp", "weather"),
+    selected_experiments: Sequence[str] = ("bases", "bhp", "weather", "quads"),
     replications: int = 20,
     num_incidents: Optional[int] = None,
     base_seed: Optional[int] = None,
@@ -270,7 +333,7 @@ def run_experiment_campaign(
         scenarios = []
         chosen = [s.strip().lower() for s in selected_experiments]
         if "all" in chosen:
-            chosen = ["bases", "bhp", "weather"]
+            chosen = ["bases", "bhp", "weather", "quads"]
 
         if "bases" in chosen:
             if optimized_bases_path is None:
@@ -289,6 +352,8 @@ def run_experiment_campaign(
             scenarios.append(build_bhp_scenario(catalog=catalog, config=cfg))
         if "weather" in chosen:
             scenarios.append(build_weather_scenario(catalog=catalog, config=cfg))
+        if "quads" in chosen:
+            scenarios.append(build_quads_scenario(catalog=catalog, config=cfg))
 
     runner = MonteCarloRunner(
         config=cfg,
@@ -359,8 +424,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--experiments",
         nargs="+",
         default=["all"],
-        choices=["all", "bases", "bhp", "weather"],
-        help="Lista eksperymentów do uruchomienia (domyślnie: all).",
+        choices=["all", "bases", "bhp", "weather", "quads"],
+        help="Lista eksperymentów do uruchomienia (domyślnie: all = bases, bhp, weather, quads).",
     )
     parser.add_argument(
         "--replications",

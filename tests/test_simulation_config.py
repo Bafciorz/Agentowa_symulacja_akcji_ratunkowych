@@ -200,3 +200,45 @@ def test_end_to_end_simulation_runner_with_config_profiles():
     assert res_winter.total_incidents == 8
     assert res_summer.resolved_count >= 1
     assert res_winter.mean_response_time > res_summer.mean_response_time
+
+
+def test_search_dispatch_and_quads_config_sections():
+    """Weryfikacja nowych sekcji 'search', 'dispatch', 'gopr_standard_quads' oraz walidacji."""
+    cfg = SimulationConfig.load_default()
+
+    search_cfg = cfg.build_search_config()
+    assert search_cfg.day_detection_radius_m == pytest.approx(250.0)
+    assert search_cfg.fog_detection_radius_m == pytest.approx(100.0)
+    assert search_cfg.base_pod == pytest.approx(0.85)
+    assert search_cfg.poa_num_samples == 48
+    assert cfg.build_search_manager().config == search_cfg
+
+    disp_cfg = cfg.build_dispatch_eligibility_config()
+    assert disp_cfg.first_responder_min_eta_gain_min == pytest.approx(5.0)
+    assert disp_cfg.enforce_energy_threshold is True
+    assert disp_cfg.enforce_equipment_check is True
+    assert cfg.build_dispatch_eligibility_evaluator().config == disp_cfg
+
+    quad_policy = cfg.get_patrol_policy("gopr_standard_quads")
+    assert quad_policy.disable_quads is False
+    assert quad_policy.min_patrol_size == 2
+    assert quad_policy.search_team_size == 3
+    assert quad_policy.stretcher_team_size == 4
+
+    sq_quads = cfg.build_status_quo_quads_bases()
+    assert len(sq_quads) == 4
+    assert sum(b.quads for b in sq_quads) > 0
+    for b in sq_quads:
+        assert b.validate_allocation() == []
+
+    # Walidacja błędnych wartości w sekcjach search i dispatch
+    raw = cfg.to_dict()
+    bad_pod = copy.deepcopy(raw)
+    bad_pod["search"]["base_pod"] = 1.5
+    with pytest.raises(ValueError, match="base_pod"):
+        SimulationConfig.from_dict(bad_pod)
+
+    bad_disp = copy.deepcopy(raw)
+    bad_disp["dispatch"]["first_responder_min_eta_gain_min"] = -1.0
+    with pytest.raises(ValueError, match="first_responder_min_eta_gain_min"):
+        SimulationConfig.from_dict(bad_disp)
