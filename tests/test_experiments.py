@@ -210,3 +210,65 @@ def test_full_campaign_end_to_end_exports_json_csv_and_png():
         ):
             png_path = out_dir / png_name
             assert png_path.exists() and png_path.stat().st_size > 10_000
+
+
+def test_monte_carlo_runner_caches_spatial_sampler_and_preserves_determinism(monkeypatch):
+    """
+    Weryfikuje optymalizację współdzielenia TerrainSpatialSampler:
+    1. `BenchmarkDataset.generate(..., spatial_sampler=shared)` daje identyczne zdarzenia jak bez cache.
+    2. `MonteCarloRunner` buduje sampler przestrzenny tylko RAZ mimo wielu replikacji i wielu scenariuszy.
+    """
+    from src.metrics.simulation_runner import BenchmarkDataset
+    from src.routing.rescuer.terrain_routing import TerrainRoutingService
+    from tests.test_terrain_spatial_sampler import _build_synthetic_dem_graph
+
+    cfg = SimulationConfig.load_default()
+    graph = _build_synthetic_dem_graph()
+    routing = TerrainRoutingService(graph, default_weather=cfg.get_weather("summer"))
+    catalog = cfg.load_base_catalog()
+    catalog.snap_all_to_graph(graph)
+    sq_bases = cfg.build_status_quo_bases(catalog=catalog)
+
+    # 1. Bit-for-bit identyczność zbioru benchmarkowego przy reużyciu TerrainSpatialSampler
+    shared_sampler = cfg.build_spatial_sampler(graph=graph)
+    ds_uncached = BenchmarkDataset.generate(num_incidents=12, seed=77, config=cfg, graph=graph)
+    ds_cached = BenchmarkDataset.generate(
+        num_incidents=12, seed=77, config=cfg, graph=graph, spatial_sampler=shared_sampler
+    )
+    assert [
+        (i.incident_id, i.target_node, i.created_at, i.incident_type, i.priority, i.rescue_duration)
+        for i in ds_cached.incidents
+    ] == [
+        (i.incident_id, i.target_node, i.created_at, i.incident_type, i.priority, i.rescue_duration)
+        for i in ds_uncached.incidents
+    ]
+
+    # 2. Zliczanie wywołań build_spatial_sampler w MonteCarloRunner dla 2 scenariuszy x 4 replikacje
+    build_calls = {"count": 0}
+    original_build = cfg.build_spatial_sampler
+
+    def _counting_build(*args, **kwargs):
+        build_calls["count"] += 1
+        return original_build(*args, **kwargs)
+
+    monkeypatch.setattr(cfg, "build_spatial_sampler", _counting_build)
+
+    scenario = ExperimentScenario(
+        scenario_id="cache_check",
+        title="Test cache TerrainSpatialSampler",
+        variants=[
+            ExperimentVariant(
+                name="Status Quo",
+                allocation_provider=StaticAllocationProvider(sq_bases),
+                weather_profile="summer",
+                patrol_profile="gopr_pairs",
+            )
+        ],
+    )
+
+    runner = MonteCarloRunner(config=cfg, routing_service=routing, graph=graph)
+    runner.run_scenario(scenario, replications=4, num_incidents=5, base_seed=42, peak_mean=25.0)
+    runner.run_scenario(scenario, replications=4, num_incidents=5, base_seed=100, peak_mean=25.0)
+
+    assert build_calls["count"] == 1
+

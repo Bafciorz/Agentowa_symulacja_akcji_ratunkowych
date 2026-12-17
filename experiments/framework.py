@@ -23,6 +23,7 @@ from scipy import stats
 from src.core.base import RescueBase, RescueBaseCatalog
 from src.core.config import SimulationConfig
 from src.core.patrol import PatrolPolicy
+from src.core.stochastic_interface import AbstractSpatialSampler
 from src.metrics.simulation_runner import (
     BenchmarkDataset,
     SimulationResults,
@@ -633,6 +634,7 @@ class MonteCarloRunner:
         graph: Optional[nx.DiGraph] = None,
         fitness_fn: Optional[FitnessFunction] = None,
         metrics: Optional[Sequence[MetricSpec]] = None,
+        spatial_sampler: Optional[AbstractSpatialSampler] = None,
         verbose: bool = False,
     ):
         self.config = config
@@ -642,7 +644,18 @@ class MonteCarloRunner:
         self.metrics: List[MetricSpec] = (
             list(metrics) if metrics is not None else build_default_metrics(self.fitness_fn)
         )
+        self._spatial_sampler: Optional[AbstractSpatialSampler] = spatial_sampler
         self.verbose = bool(verbose)
+
+    def get_spatial_sampler(self) -> AbstractSpatialSampler:
+        """
+        Zwraca współdzielony sampler przestrzenny (np. TerrainSpatialSampler na dużym grafie .pkl).
+        Budowany jednorazowo i reużywany we wszystkich replikacjach oraz scenariuszach,
+        co eliminuje wielokrotne indeksowanie spójnej składowej i drzewa cKDTree.
+        """
+        if self._spatial_sampler is None:
+            self._spatial_sampler = self.config.build_spatial_sampler(graph=self.graph)
+        return self._spatial_sampler
 
     def run_scenario(
         self,
@@ -669,6 +682,7 @@ class MonteCarloRunner:
         seeds = [resolved_base_seed + i for i in range(replications)]
 
         # 1. Generowanie wspólnych zbiorów wypadków (CRN) dla wszystkich wariantów
+        shared_spatial_sampler = self.get_spatial_sampler()
         datasets: List[BenchmarkDataset] = [
             BenchmarkDataset.generate(
                 num_incidents=resolved_num_incidents,
@@ -677,6 +691,7 @@ class MonteCarloRunner:
                 off_peak_mean=off_peak_mean,
                 config=self.config,
                 graph=self.graph,
+                spatial_sampler=shared_spatial_sampler,
             )
             for seed in seeds
         ]

@@ -27,6 +27,7 @@ from src.core.stochastic_generator import (
     StochasticIncidentGenerator,
     TerrainSpatialSampler,
 )
+from src.core.stochastic_interface import AbstractSpatialSampler
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.gorce_trails_network import GorceTrailRoutingService, GORCE_TRAIL_NODES
 from src.routing.weather_conditions import WeatherConditions
@@ -99,10 +100,13 @@ class BenchmarkDataset:
         generator: Optional[StochasticIncidentGenerator] = None,
         config: Optional[SimulationConfig] = None,
         graph: Optional[nx.DiGraph] = None,
+        spatial_sampler: Optional[AbstractSpatialSampler] = None,
     ) -> "BenchmarkDataset":
         """
         Metoda fabryczna: wytwarza powtarzalny zbiór N wypadków
         zgodnie z niejednorodnym procesem Poissona (opcjonalnie z SimulationConfig i grafem DEM .pkl).
+        Przekazanie gotowego `spatial_sampler` pozwala uniknąć wielokrotnego budowania indeksu cKDTree
+        przy generowaniu wielu replikacji Monte Carlo na dużym grafie terenu.
         """
         resolved_num = (
             num_incidents
@@ -123,7 +127,11 @@ class BenchmarkDataset:
         if generator is not None:
             gen = generator
         elif config is not None:
-            gen = config.build_incident_generator(seed=resolved_seed, graph=graph)
+            gen = config.build_incident_generator(
+                seed=resolved_seed,
+                spatial_sampler=spatial_sampler,
+                graph=graph,
+            )
             if peak_mean is not None or off_peak_mean is not None or start_hour is not None:
                 gen.arrival_process = PoissonArrivalProcess(
                     peak_mean=peak_mean if peak_mean is not None else config.arrival_process.peak_mean_min,
@@ -135,13 +143,17 @@ class BenchmarkDataset:
                     peak_end=config.arrival_process.peak_end,
                 )
         else:
-            spatial_sampler = TerrainSpatialSampler(graph=graph) if graph is not None else None
+            resolved_sampler = (
+                spatial_sampler
+                if spatial_sampler is not None
+                else (TerrainSpatialSampler(graph=graph) if graph is not None else None)
+            )
             gen = StochasticIncidentGenerator(
                 seed=resolved_seed,
                 start_hour=resolved_start_hour,
                 peak_mean=60.0 if peak_mean is None else peak_mean,
                 off_peak_mean=240.0 if off_peak_mean is None else off_peak_mean,
-                spatial_sampler=spatial_sampler,
+                spatial_sampler=resolved_sampler,
             )
 
         incidents_list: List[Incident] = []

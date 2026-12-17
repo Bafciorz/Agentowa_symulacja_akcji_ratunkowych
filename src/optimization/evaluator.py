@@ -141,6 +141,7 @@ class AllocationObjectiveEvaluator:
                 for idx, ds in enumerate(self.datasets)
             ]
         else:
+            shared_spatial_sampler = self.config.build_spatial_sampler(graph=self.sampler_graph)
             self.datasets = [
                 BenchmarkDataset.generate(
                     num_incidents=resolved_incidents,
@@ -149,6 +150,7 @@ class AllocationObjectiveEvaluator:
                     off_peak_mean=off_peak_mean_min,
                     config=self.config,
                     graph=self.sampler_graph,
+                    spatial_sampler=shared_spatial_sampler,
                 )
                 for seed in self.train_seeds
             ]
