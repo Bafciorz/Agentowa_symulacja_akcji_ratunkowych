@@ -28,7 +28,7 @@ def main():
         "--graph",
         type=str,
         default=None,
-        help="Ścieżka do pliku GraphML (domyślnie: data/trails/gorce_terrain_grid.graphml)"
+        help="Ścieżka do pliku grafu .graphml lub .pkl (domyślnie: data/graphs/gorce_terrain_grid.graphml lub .pkl)"
     )
     parser.add_argument(
         "--output",
@@ -36,13 +36,22 @@ def main():
         dest="output_html",
         type=str,
         default=None,
-        help="Ścieżka do wyjściowego pliku HTML (domyślnie: data/trails/gorce_terrain_3d.html)"
+        help="Ścieżka do wyjściowego pliku HTML (domyślnie: data/visualizations/gorce_terrain_3d.html)"
     )
 
     args = parser.parse_args()
 
-    graph_path = Path(args.graph) if args.graph else PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
-    output_html_path = Path(args.output_html) if args.output_html else PROJECT_ROOT / "data" / "trails" / "gorce_terrain_3d.html"
+    if args.graph:
+        graph_path = Path(args.graph)
+    else:
+        default_graphml = PROJECT_ROOT / "data" / "graphs" / "gorce_terrain_grid.graphml"
+        default_pkl = PROJECT_ROOT / "data" / "graphs" / "gorce_terrain_grid.pkl"
+        graph_path = default_graphml if (default_graphml.is_file() or not default_pkl.is_file()) else default_pkl
+    output_html_path = (
+        Path(args.output_html)
+        if args.output_html
+        else PROJECT_ROOT / "data" / "visualizations" / "gorce_terrain_3d.html"
+    )
 
     print("=" * 80)
     print(" INTERAKTYWNA WIZUALIZACJA 3D TERENU (HTML / WEBGL)")

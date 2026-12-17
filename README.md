@@ -14,7 +14,7 @@ python run_simulation.py
 ```
 *(równoważnie: `python run_gorce_trails_simulation.py`)*
 
-Uruchamia pełny dyżur operacyjny GOPR w SimPy (niejednorodny proces Poissona, Triage, koordynacja noszowa `simpy.AllOf`, fizyka terenu Campbell–Sullivan, warunki pogodowe) oraz generuje interaktywną mapę topograficzną `gorce_rescue_map.html` do otwarcia w przeglądarce.
+Uruchamia pełny dyżur operacyjny GOPR w SimPy (niejednorodny proces Poissona, Triage, koordynacja noszowa `simpy.AllOf`, fizyka terenu Campbell–Sullivan, warunki pogodowe) oraz generuje interaktywną mapę topograficzną `data/visualizations/gorce_rescue_map.html` do otwarcia w przeglądarce.
 
 ### 3. Prosty scenariusz testowy (węzły 0..8)
 ```bash
@@ -190,9 +190,9 @@ Wszystkie narzędzia związane z pozyskiwaniem danych, budową siatki terenu, in
 ### Instrukcja uruchomienia krok po kroku
 
 #### Krok 0. (Zalecany) Błyskawiczny satelitarny raster DEM (`data/downloaders/download_dem_raster.py`)
-Pobiera publiczne kafelki numerycznego modelu terenu **Copernicus DEM 30m (GLO-30)** z rejestru AWS Open Data / ESA, łączy je i przycina do terenu Gorców jako plik `data/dem/gorce_dem.tif`.
+Pobiera publiczne kafelki numerycznego modelu terenu **Copernicus DEM 30m (GLO-30)** z rejestru AWS Open Data / ESA, łączy je i przycina do terenu Gorców jako plik `data/geo/gorce_dem.tif`.
 * **Koniec z limitami HTTP 429**: Pobranie kafelków GeoTIFF zajmuje ~5-10 sekund (brak jakichkolwiek limitów zapytań).
-* **Błyskawiczne próbkowanie**: Program do budowy siatki terenu automatycznie wykrywa `data/dem/gorce_dem.tif` i próbkuje nawet **95 000 punktów wysokościowych w ułamku sekundy** całkowicie offline za pomocą biblioteki `rasterio`.
+* **Błyskawiczne próbkowanie**: Program do budowy siatki terenu automatycznie wykrywa `data/geo/gorce_dem.tif` i próbkuje nawet **95 000 punktów wysokościowych w ułamku sekundy** całkowicie offline za pomocą biblioteki `rasterio`.
 
 ```bash
 # Jednorazowe pobranie rastra satelitarnego dla całych Gorców:
@@ -200,7 +200,7 @@ python data/downloaders/download_dem_raster.py
 ```
 
 #### 1a. Pobieranie siatki wysokościowej terenu (`data/downloaders/download_terrain_data.py`)
-Generuje regularną siatkę punktów dla **całego rejonu operacyjnego GOPR w Gorcach** (od Rabki po Krościenko i od Mszany po Nowy Targ) oraz przypisuje rzędne wysokościowe z modelu satelitarnego Copernicus DEM 30m (`data/dem/gorce_dem.tif`).
+Generuje regularną siatkę punktów dla **całego rejonu operacyjnego GOPR w Gorcach** (od Rabki po Krościenko i od Mszany po Nowy Targ) oraz przypisuje rzędne wysokościowe z modelu satelitarnego Copernicus DEM 30m (`data/geo/gorce_dem.tif`).
 
 ```bash
 # Domyślne pobranie całego terenu operacyjnego GOPR (siatka co 100 m):
@@ -211,22 +211,29 @@ python data/downloaders/download_terrain_data.py --step 200
 ```
 
 #### 1b. Pobieranie szlaków turystycznych i dróg leśnych (`data/downloaders/download_trails_data.py`)
-Pobiera rzeczywistą sieć szlaków turystycznych (pieszych, górskich i dróg leśnych) z bazy OpenStreetMap (OSM) za pomocą biblioteki `osmnx` i transformuje je do układu metrycznego EPSG:2180.
+Pobiera rzeczywistą sieć szlaków turystycznych (pieszych, górskich i dróg leśnych) z bazy OpenStreetMap (OSM) i transformuje je do układu metrycznego EPSG:2180.
 
 ```bash
-# Pobranie szlaków dla profilu Gorców (do pliku data/trails/gorce_trails.geojson):
+# Pobranie szlaków dla profilu Gorców (do pliku data/geo/gorce_trails.geojson):
 python data/downloaders/download_trails_data.py
 ```
 
 #### 1c. Pobieranie sieci rzecznej, potoków, zbiorników wodnych i mostów (`data/downloaders/download_water_data.py`)
-Pobiera z OpenStreetMap rzeki (`waterway=river/canal`), potoki górskie (`waterway=stream/brook/ditch/drain`), zbiorniki wodne (`natural=water`) oraz mosty i brody (`bridge=*`, `ford=yes`) i zapisuje w układzie metrycznym `EPSG:2180` jako `data/water/gorce_water.geojson`.
+Pobiera z OpenStreetMap rzeki (`waterway=river/canal`), potoki górskie (`waterway=stream/brook/ditch/drain`), zbiorniki wodne (`natural=water`) oraz mosty i brody (`bridge=*`, `ford=yes`) i zapisuje w układzie metrycznym `EPSG:2180` jako `data/geo/gorce_water.geojson`.
 
 ```bash
 python data/downloaders/download_water_data.py
 ```
 
+#### 1d. Pobieranie satelitarnego pokrycia terenu ESA WorldCover 10m (`data/downloaders/download_landcover_raster.py`)
+Pobiera wycinek mapy zalesienia i pokrycia terenu ESA WorldCover 10m jako `data/geo/gorce_worldcover.tif`.
+
+```bash
+python data/downloaders/download_landcover_raster.py
+```
+
 #### 2. Budowa grafu rzeźby terenu, szlaków i sieci hydrograficznej (`data/mappers/build_terrain_graph.py`)
-Działa **w 100% offline**. Wczytuje punkty siatki `data/dem/terrain_points.json`, szlaki `data/trails/gorce_trails.geojson` oraz wody `data/water/gorce_water.geojson` i buduje **wielowarstwowy graf topograficzny**:
+Działa **w 100% offline**. Wczytuje punkty siatki `data/geo/terrain_points.json`, szlaki `data/geo/gorce_trails.geojson`, wody `data/geo/gorce_water.geojson` oraz pokrycie terenu `data/geo/gorce_worldcover.tif` i buduje **wielowarstwowy graf topograficzny** zapisywany do `data/graphs/gorce_terrain_grid.pkl` (oraz opcjonalnie `data/graphs/gorce_terrain_grid.graphml`):
 1. **Warstwa terenu (`node_type="terrain"`, `edge_type="terrain"`):** regularna siatka punktów o 8-kierunkowym sąsiedztwie z oporem pozaszlakowym (`4.0x`).
 2. **Warstwa szlaków (`node_type="trail"`, `edge_type="trail"`):** punkty szlaków są dodawane do grafu **na ich dokładnych oryginalnych współrzędnych** (z ciągłą interpolacją dwuliniową wysokości z rastra `gorce_dem.tif` lub IDW) i łączone wzdłuż przebiegu szlaku (`on_path=True`, opór `1.0x`). Odizolowane fragmenty ścieżek wewnątrz mapy niepołączone z główną siecią szlaków są automatycznie odfiltrowywane (zachowywana jest główna sieć oraz szlaki brzegowe o długości $\ge 500\text{ m}$; można to wyłączyć flagą `--keep-isolated-trails`).
 3. **Warstwa hydrograficzna i mostowa (`node_type="water"` / `"bridge"`):**
@@ -253,7 +260,7 @@ python data/mappers/build_terrain_graph.py --trail-connect-k 4 --water-connect-k
 ```
 
 #### 3. Wizualizacja i eksploracja 3D ze szlakami i wodami (`data/visualizers/visualize_terrain_3d.py`)
-Działa **w 100% offline**. Wczytuje wygenerowany graf `data/trails/gorce_terrain_grid.graphml` i tworzy **interaktywny model 3D WebGL (`data/trails/gorce_terrain_3d.html`)**:
+Działa **w 100% offline**. Wczytuje wygenerowany graf `data/graphs/gorce_terrain_grid.graphml` (lub `.pkl`) i tworzy **interaktywny model 3D WebGL (`data/visualizations/gorce_terrain_3d.html`)**:
 * **Szlaki i mosty na czerwono**: Oryginalne węzły i odcinki szlaków są wyraźnie wyróżnione **czerwonym kolorem** nad rzeźbą terenu.
 * **Rzeki, zbiorniki i potoki na niebiesko**: Nieprzekraczalne rzeki i zbiorniki renderowane są w głębokim błękicie, a potoki górskie w jasnym błękicie (z osobnym przełącznikiem w panelu UI).
 * **Podgląd łączników**: Przycisk w panelu pozwala włączyć podgląd bursztynowych krawędzi łączących szlaki i potoki z siatką terenu.
@@ -275,23 +282,33 @@ Agentowa_symulacja_akcji_ratunkowych/
 ├── config/                      # Pliki konfiguracyjne symulacji (JSON)
 │   ├── candidate_bases.json     # Katalog 14 lokalizacji kandydujących baz GOPR w Gorcach
 │   └── simulation_config.json   # Centralna konfiguracja symulacji (NHPP, Triage, pogoda, patrole, budżet)
-├── data/                        # Wszystkie dane GIS oraz narzędzia przetwarzania terenu
-│   ├── dem/                     # Rzędne wysokościowe i raster
-│   │   ├── gorce_dem.tif        # Sklejony i przycięty satelitarny raster GeoTIFF (Copernicus DEM 30m)
-│   │   └── terrain_points.json  # Punkty terenu z rzędnymi (x, y, z)
-│   ├── trails/                  # Wygenerowane grafy i wizualizacje
-│   │   ├── gorce_trails.geojson       # Geometrie szlaków turystycznych i dróg leśnych z OSM
-│   │   ├── gorce_terrain_grid.graphml # Graf topograficzny terenu ze szlakami i wagami Toblera
-│   │   ├── gorce_terrain_3d.html      # Interaktywny model 3D WebGL z czerwonymi szlakami
-│   │   └── gopr_boundary.geojson      # Granice obszaru operacyjnego GOPR
+├── data/                        # Wszystkie dane GIS, grafy, wizualizacje oraz narzędzia przetwarzania terenu
+│   ├── geo/                     # Surowe i przetworzone dane geograficzne (NMT, pokrycie terenu, wektory OSM)
+│   │   ├── gorce_dem.tif              # Sklejony i przycięty satelitarny raster GeoTIFF (Copernicus DEM 30m)
+│   │   ├── gorce_worldcover.tif       # Satelitarna mapa zalesienia i pokrycia terenu (ESA WorldCover 10m)
+│   │   ├── terrain_points.json        # Punkty siatki terenu z rzędnymi (x, y, z)
+│   │   ├── gopr_boundary.geojson      # Granice obszaru operacyjnego GOPR
+│   │   ├── gorce_trails.geojson       # Geometrie szlaków turystycznych i ścieżek górskich z OSM
+│   │   ├── gorce_water.geojson        # Rzeki, potoki górskie, zbiorniki wodne i mosty/brody z OSM
+│   │   └── cache_tiles/               # Lokalna pamięć podręczna pobranych kafelków GeoTIFF
+│   ├── graphs/                  # Zbudowane grafy topograficzne terenu
+│   │   ├── gorce_terrain_grid.pkl     # Szybki binarny graf topograficzny terenu (pickle)
+│   │   └── gorce_terrain_grid.graphml # Eksport grafu topograficznego w formacie XML GraphML
+│   ├── visualizations/          # Wygenerowane interaktywne mapy i wizualizacje HTML
+│   │   ├── gorce_terrain_3d.html      # Interaktywny model 3D WebGL ze szlakami i siecią wodną
+│   │   └── gorce_rescue_map.html      # Interaktywna mapa topograficzna akcji ratunkowych (Leaflet)
+│   ├── benchmarks/              # Wzorcowe zbiory testowe zdarzeń ratunkowych
+│   │   └── benchmark_100_incidents.json # Zbiór benchmarkowy 100 wypadków
 │   ├── downloaders/             # Narzędzia pobierania danych (Program 1)
-│   │   ├── download_dem_raster.py     # Pobieracz satelitarnego rastra GeoTIFF (Copernicus DEM)
-│   │   ├── terrain_downloader.py      # Klasa TerrainDownloader
-│   │   ├── download_terrain_data.py   # Skrypt CLI siatki wysokościowej terenu
-│   │   └── download_trails_data.py    # Skrypt CLI pobierania szlaków turystycznych z OSM
+│   │   ├── download_dem_raster.py       # Pobieracz satelitarnego rastra GeoTIFF (Copernicus DEM)
+│   │   ├── download_landcover_raster.py # Pobieracz rastra pokrycia terenu (ESA WorldCover 10m)
+│   │   ├── terrain_downloader.py        # Klasa TerrainDownloader
+│   │   ├── download_terrain_data.py     # Skrypt CLI siatki wysokościowej terenu
+│   │   ├── download_trails_data.py      # Skrypt CLI pobierania szlaków turystycznych z OSM
+│   │   └── download_water_data.py       # Skrypt CLI pobierania sieci wodnej i mostów z OSM
 │   ├── mappers/                 # Narzędzia budowy grafu (Program 2)
-│   │   ├── terrain_mapper.py          # Klasa TerrainGraphMapper (siatka + szlaki + Tobler)
-│   │   └── build_terrain_graph.py     # Skrypt CLI budowy grafu z oporem podłoża
+│   │   ├── terrain_mapper.py          # Klasa TerrainGraphMapper (siatka + szlaki + wody + Campbell-Sullivan)
+│   │   └── build_terrain_graph.py     # Skrypt CLI budowy grafu (.pkl oraz .graphml)
 │   └── visualizers/             # Narzędzia wizualizacji 3D (Program 3)
 │       ├── terrain_visualizer.py      # Moduł renderujący Three.js (szlaki podświetlone na czerwono)
 │       └── visualize_terrain_3d.py    # Skrypt uruchomieniowy CLI wizualizacji 3D

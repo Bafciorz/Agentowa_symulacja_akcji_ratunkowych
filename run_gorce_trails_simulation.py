@@ -169,7 +169,7 @@ def main():
         print(f" - {r.agent_id:15s} ({typ:8s}) | Pozycja: {loc_name:30s} | Status: {r.state.value}")
 
     # 8. Generowanie interaktywnej mapy HTML Leaflet
-    map_file = PROJECT_ROOT / "gorce_rescue_map.html"
+    map_file = PROJECT_ROOT / "data" / "visualizations" / "gorce_rescue_map.html"
     routing.generate_interactive_map(str(map_file), incidents=incidents)
     print("\n" + "=" * 85)
     print(f"[MAPA] Interaktywna mapa topograficzna akcji została pomyślnie wygenerowana:")

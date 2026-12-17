@@ -49,25 +49,25 @@ def main():
         "--output",
         type=str,
         default=None,
-        help="Ścieżka do pliku wyjściowego JSON z punktami (domyślnie: data/dem/terrain_points.json)"
+        help="Ścieżka do pliku wyjściowego JSON z punktami (domyślnie: data/geo/terrain_points.json)"
     )
     parser.add_argument(
         "--boundary-output",
         type=str,
         default=None,
-        help="Ścieżka do pliku GeoJSON z granicami (domyślnie: data/trails/gopr_boundary.geojson)"
+        help="Ścieżka do pliku GeoJSON z granicami (domyślnie: data/geo/gopr_boundary.geojson)"
     )
     parser.add_argument(
         "--dem-file",
         type=str,
         default=None,
-        help="Opcjonalna ścieżka do lokalnego pliku rastrowego GeoTIFF NMT (domyślnie: data/dem/gorce_dem.tif)"
+        help="Opcjonalna ścieżka do lokalnego pliku rastrowego GeoTIFF NMT (domyślnie: data/geo/gorce_dem.tif)"
     )
 
     args = parser.parse_args()
 
-    output_points_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "dem" / "terrain_points.json"
-    output_boundary_path = Path(args.boundary_output) if args.boundary_output else PROJECT_ROOT / "data" / "trails" / "gopr_boundary.geojson"
+    output_points_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "geo" / "terrain_points.json"
+    output_boundary_path = Path(args.boundary_output) if args.boundary_output else PROJECT_ROOT / "data" / "geo" / "gopr_boundary.geojson"
 
     area_display = "Rejon Operacyjny Grupy Podhalańskiej GOPR - Gorce" if not args.bbox else f"Własny BBox {args.bbox}"
 

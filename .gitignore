@@ -15,16 +15,16 @@ __pycache__/
 
 # Simulation and terrain local data / caches
 cache/
-data/dem/cache_tiles/
+data/geo/cache_tiles/
 *.tif
 
-# Wygenerowane duże grafy terenu i modele 3D
+# Wygenerowane duże grafy terenu i wizualizacje HTML
 *.graphml
 *.pkl
-data/trails/*.html
+data/visualizations/*.html
 
 # macOS
 .DS_Store
 raport_postepu_2.tex
-data/water/gorce_water.geojson
+data/geo/gorce_water.geojson
 experiments/output/

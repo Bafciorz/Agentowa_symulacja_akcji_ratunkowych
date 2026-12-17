@@ -6,7 +6,7 @@ ESA WorldCover 10m v200 (Sentinel-1 / Sentinel-2) z publicznego repozytorium AWS
 
 Wykorzystuje format Cloud-Optimized GeoTIFF (COG) oraz zapytania HTTP Range, aby pobrać
 wyłącznie wycinek Rejonu Operacyjnego GOPR - Gorce (~4-8 MB zamiast pełnych kafelków >120 MB)
-i zapisać zoptymalizowany raster GeoTIFF do: data/dem/gorce_worldcover.tif.
+i zapisać zoptymalizowany raster GeoTIFF do: data/geo/gorce_worldcover.tif.
 
 Lokalizacja: data/downloaders/download_landcover_raster.py
 Uruchomienie:
@@ -703,7 +703,7 @@ def ensure_landcover_raster(
     Jeśli plik już istnieje, natychmiast zwraca ścieżkę; w przeciwnym razie pobiera wycinek z AWS.
     """
     if output_path is None:
-        output_path = PROJECT_ROOT / "data" / "dem" / "gorce_worldcover.tif"
+        output_path = PROJECT_ROOT / "data" / "geo" / "gorce_worldcover.tif"
 
     downloader = WorldCoverDownloader()
     return downloader.download_and_crop(
@@ -745,7 +745,7 @@ def main() -> None:
         "--output",
         type=str,
         default=None,
-        help="Ścieżka wyjściowego pliku GeoTIFF (domyślnie: data/dem/gorce_worldcover.tif)",
+        help="Ścieżka wyjściowego pliku GeoTIFF (domyślnie: data/geo/gorce_worldcover.tif)",
     )
     parser.add_argument(
         "--force",
@@ -773,7 +773,7 @@ def main() -> None:
         max_lon += args.margin
         max_lat += args.margin
 
-    output_tif = Path(args.output) if args.output else PROJECT_ROOT / "data" / "dem" / "gorce_worldcover.tif"
+    output_tif = Path(args.output) if args.output else PROJECT_ROOT / "data" / "geo" / "gorce_worldcover.tif"
 
     print("=" * 85)
     print(" POBIERANIE MAPY POKRYCIA I ZAGĘSZCZENIA TERENU (ESA WORLDCOVER 10M - AWS COG)")

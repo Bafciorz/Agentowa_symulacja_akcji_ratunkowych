@@ -137,7 +137,7 @@ class TerrainDownloader:
 
         # Automatyczne wykrycie lub pobranie domyślnego pliku rastrowego gorce_dem.tif
         if dem_raster_path is None:
-            default_dem = Path(__file__).resolve().parent.parent / "dem" / "gorce_dem.tif"
+            default_dem = Path(__file__).resolve().parent.parent / "geo" / "gorce_dem.tif"
             if not default_dem.is_file():
                 from data.downloaders.download_dem_raster import ensure_dem_raster
                 default_dem = ensure_dem_raster(default_dem)

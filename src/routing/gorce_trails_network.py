@@ -346,7 +346,7 @@ class GorceTrailRoutingService(AbstractRoutingService):
 
     def generate_interactive_map(
         self,
-        output_path: str = "gorce_rescue_map.html",
+        output_path: str = "data/visualizations/gorce_rescue_map.html",
         incidents: Optional[List[Any]] = None,
         rescuer_paths: Optional[Dict[str, List[Tuple[str, str]]]] = None
     ) -> str:

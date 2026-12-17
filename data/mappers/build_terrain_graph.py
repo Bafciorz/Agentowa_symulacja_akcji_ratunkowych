@@ -28,19 +28,19 @@ def main():
         "--points-file",
         type=str,
         default=None,
-        help="Ścieżka do pliku JSON z punktami (domyślnie: data/dem/terrain_points.json)"
+        help="Ścieżka do pliku JSON z punktami (domyślnie: data/geo/terrain_points.json)"
     )
     parser.add_argument(
         "--trails-file",
         type=str,
         default=None,
-        help="Ścieżka do pliku GeoJSON ze szlakami (domyślnie: data/trails/gorce_trails.geojson)"
+        help="Ścieżka do pliku GeoJSON ze szlakami (domyślnie: data/geo/gorce_trails.geojson)"
     )
     parser.add_argument(
         "--water-file",
         type=str,
         default=None,
-        help="Ścieżka do pliku GeoJSON z rzekami/potokami/mostami (domyślnie: data/water/gorce_water.geojson)"
+        help="Ścieżka do pliku GeoJSON z rzekami/potokami/mostami (domyślnie: data/geo/gorce_water.geojson)"
     )
     parser.add_argument(
         "--water-connect-k",
@@ -58,13 +58,13 @@ def main():
         "--dem-file",
         type=str,
         default=None,
-        help="Ścieżka do pliku rastra DEM GeoTIFF (domyślnie: data/dem/gorce_dem.tif)"
+        help="Ścieżka do pliku rastra DEM GeoTIFF (domyślnie: data/geo/gorce_dem.tif)"
     )
     parser.add_argument(
         "--landcover-file",
         type=str,
         default=None,
-        help="Ścieżka do rastra pokrycia terenu ESA WorldCover 10m (domyślnie: data/dem/gorce_worldcover.tif)"
+        help="Ścieżka do rastra pokrycia terenu ESA WorldCover 10m (domyślnie: data/geo/gorce_worldcover.tif)"
     )
     parser.add_argument(
         "--landcover-window",
@@ -106,13 +106,13 @@ def main():
         "--output-pickle",
         type=str,
         default=None,
-        help="Ścieżka do wyjściowego pliku binarnego .pkl (domyślnie: data/trails/gorce_terrain_grid.pkl)"
+        help="Ścieżka do wyjściowego pliku binarnego .pkl (domyślnie: data/graphs/gorce_terrain_grid.pkl)"
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Ścieżka do wyjściowego pliku grafu (.pkl lub .graphml; domyślnie: data/trails/gorce_terrain_grid.graphml)"
+        help="Ścieżka do wyjściowego pliku grafu (.pkl lub .graphml; domyślnie: data/graphs/gorce_terrain_grid.graphml)"
     )
     parser.add_argument(
         "--no-graphml",
@@ -123,13 +123,13 @@ def main():
 
     args = parser.parse_args()
 
-    points_path = Path(args.points_file) if args.points_file else PROJECT_ROOT / "data" / "dem" / "terrain_points.json"
-    trails_path = Path(args.trails_file) if args.trails_file else PROJECT_ROOT / "data" / "trails" / "gorce_trails.geojson"
-    water_path = Path(args.water_file) if args.water_file else PROJECT_ROOT / "data" / "water" / "gorce_water.geojson"
-    landcover_path = Path(args.landcover_file) if args.landcover_file else PROJECT_ROOT / "data" / "dem" / "gorce_worldcover.tif"
+    points_path = Path(args.points_file) if args.points_file else PROJECT_ROOT / "data" / "geo" / "terrain_points.json"
+    trails_path = Path(args.trails_file) if args.trails_file else PROJECT_ROOT / "data" / "geo" / "gorce_trails.geojson"
+    water_path = Path(args.water_file) if args.water_file else PROJECT_ROOT / "data" / "geo" / "gorce_water.geojson"
+    landcover_path = Path(args.landcover_file) if args.landcover_file else PROJECT_ROOT / "data" / "geo" / "gorce_worldcover.tif"
 
-    default_pickle_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.pkl"
-    default_graphml_path = PROJECT_ROOT / "data" / "trails" / "gorce_terrain_grid.graphml"
+    default_pickle_path = PROJECT_ROOT / "data" / "graphs" / "gorce_terrain_grid.pkl"
+    default_graphml_path = PROJECT_ROOT / "data" / "graphs" / "gorce_terrain_grid.graphml"
 
     if args.output and Path(args.output).suffix.lower() in (".pkl", ".pickle"):
         output_pickle_path = Path(args.output_pickle) if args.output_pickle else Path(args.output)
@@ -211,7 +211,7 @@ def main():
         landcover_window_meters=args.landcover_window,
     )
 
-    # 3. Zapis do pliku binarnego .pkl (domyślnie data/trails/gorce_terrain_grid.pkl) oraz opcjonalnie GraphML
+    # 3. Zapis do pliku binarnego .pkl (domyślnie data/graphs/gorce_terrain_grid.pkl) oraz opcjonalnie GraphML
     mapper.save_pickle(G, str(output_pickle_path))
     if output_graph_path is not None:
         mapper.save_graph(G, str(output_graph_path))

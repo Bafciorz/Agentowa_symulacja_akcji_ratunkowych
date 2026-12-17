@@ -3,7 +3,7 @@
 """
 Automatyczny skrypt pobierający satelitarny Numeryczny Model Terenu (Copernicus DEM 30m).
 Pobiera publiczne kafelki GeoTIFF z rejestru ESA/AWS Open Data dla rejonu Gorców i GOPR,
-łączy je i zapisuje zoptymalizowany raster do data/dem/gorce_dem.tif.
+łączy je i zapisuje zoptymalizowany raster do data/geo/gorce_dem.tif.
 
 Uruchomienie:
     python data/downloaders/download_dem_raster.py
@@ -148,7 +148,7 @@ def ensure_dem_raster(output_dem_path: Optional[Path] = None) -> Path:
     W przeciwnym razie automatycznie pobiera kafelki satelitarne i tworzy gotowy raster.
     """
     if output_dem_path is None:
-        output_dem_path = PROJECT_ROOT / "data" / "dem" / "gorce_dem.tif"
+        output_dem_path = PROJECT_ROOT / "data" / "geo" / "gorce_dem.tif"
 
     if output_dem_path.is_file() and output_dem_path.stat().st_size > 1024 * 1024:
         return output_dem_path
@@ -172,7 +172,7 @@ def main():
     print(" AUTOMATYCZNY POBIERACZ NUMERYCZNEGO MODELU TERENU (COPERNICUS DEM 30M)")
     print("=" * 80)
 
-    output_dem = PROJECT_ROOT / "data" / "dem" / "gorce_dem.tif"
+    output_dem = PROJECT_ROOT / "data" / "geo" / "gorce_dem.tif"
     ensure_dem_raster(output_dem)
 
     print("\nMożesz teraz błyskawicznie wygenerować siatkę terenu GOPR w ułamku sekundy:")

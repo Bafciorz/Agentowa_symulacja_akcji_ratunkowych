@@ -263,7 +263,7 @@ class TerrainGraphMapper:
         z_out = np.full(n_pts, np.nan, dtype=np.float64)
 
         dem_file = Path(dem_raster_path) if dem_raster_path else (
-            Path(__file__).resolve().parent.parent / "dem" / "gorce_dem.tif"
+            Path(__file__).resolve().parent.parent / "geo" / "gorce_dem.tif"
         )
 
         if rasterio is not None and dem_file.is_file():

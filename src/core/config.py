@@ -86,8 +86,8 @@ class PathsConfig:
     """Ścieżki do plików wejściowych symulacji (katalog baz oraz graf DEM .pkl / .graphml)."""
 
     candidate_bases: str = "config/candidate_bases.json"
-    terrain_graph_pkl: str = "data/trails/gorce_terrain_grid.pkl"
-    terrain_graph_graphml: str = "data/trails/gorce_terrain_grid.graphml"
+    terrain_graph_pkl: str = "data/graphs/gorce_terrain_grid.pkl"
+    terrain_graph_graphml: str = "data/graphs/gorce_terrain_grid.graphml"
     use_terrain_graph: bool = False
 
     @property
@@ -114,8 +114,8 @@ class PathsConfig:
     def from_dict(cls, data: Dict[str, Any]) -> "PathsConfig":
         return cls(
             candidate_bases=str(data.get("candidate_bases", "config/candidate_bases.json")),
-            terrain_graph_pkl=str(data.get("terrain_graph_pkl", "data/trails/gorce_terrain_grid.pkl")),
-            terrain_graph_graphml=str(data.get("terrain_graph_graphml", "data/trails/gorce_terrain_grid.graphml")),
+            terrain_graph_pkl=str(data.get("terrain_graph_pkl", "data/graphs/gorce_terrain_grid.pkl")),
+            terrain_graph_graphml=str(data.get("terrain_graph_graphml", "data/graphs/gorce_terrain_grid.graphml")),
             use_terrain_graph=bool(data.get("use_terrain_graph", False)),
         )
 

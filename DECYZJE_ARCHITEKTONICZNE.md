@@ -21,8 +21,8 @@ Projekt nie jest prostą wizualizacją chodzenia po grafie, lecz pełnym studium
 ## 2. DECYZJA 1: Graf Terenu (`100 m`), Zapis `.pkl` i Szybkie Trasowanie A\*
 
 ### Założenia
-* **Zostajemy przy pełnej rozdzielczości siatki DEM `100 m`** (94 750 węzłów, 754 230 krawędzi z `data/dem/terrain_points.json` i `data/trails/gorce_trails.geojson`).
-* **Format binarny `.pkl` zamiast `.graphml`:** Plik XML `.graphml` (366 MB) ładuje się kilkanaście sekund i służy wyłącznie do zewnętrznego eksportu 3D. Na potrzeby symulacji i optymalizatora zapisujemy/ładujemy gotowy obiekt grafu przez `pickle` (`data/trails/gorce_terrain_grid.pkl`, czas odczytu `< 1 s`).
+* **Zostajemy przy pełnej rozdzielczości siatki DEM `100 m`** (94 750 węzłów, 754 230 krawędzi z `data/geo/terrain_points.json` i `data/geo/gorce_trails.geojson`).
+* **Format binarny `.pkl` zamiast `.graphml`:** Plik XML `.graphml` (366 MB) ładuje się kilkanaście sekund i służy wyłącznie do zewnętrznego eksportu 3D. Na potrzeby symulacji i optymalizatora zapisujemy/ładujemy gotowy obiekt grafu przez `pickle` (`data/graphs/gorce_terrain_grid.pkl`, czas odczytu `< 1 s`).
 * **Statyczne wagi krawędzi i geometria wyliczane raz (bez pogody):**  
   Rezygnujemy z liczenia kątów i krzywej Lorentza od zera w trakcie działania SimPy. Na wierzchołkach przechowujemy `x_metric`, `y_metric` (z fallbackiem `x`, `y`) oraz `z`, natomiast na krawędzi `(u, v)` zapisujemy:
   * `distance_2d`, `distance_3d`, `elevation_change` ($\Delta h$ w metrach) oraz `slope_ratio` ($S = \Delta h / D_{2D}$),

@@ -306,12 +306,12 @@ def main():
         "--output",
         type=str,
         default=None,
-        help="Ścieżka do pliku wyjściowego GeoJSON (domyślnie: data/water/gorce_water.geojson)"
+        help="Ścieżka do pliku wyjściowego GeoJSON (domyślnie: data/geo/gorce_water.geojson)"
     )
 
     args = parser.parse_args()
 
-    output_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "water" / "gorce_water.geojson"
+    output_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "geo" / "gorce_water.geojson"
     area_display = "Rejon Operacyjny Grupy Podhalańskiej GOPR - Gorce" if not args.bbox else f"Własny BBox {args.bbox}"
 
     print("=" * 80)

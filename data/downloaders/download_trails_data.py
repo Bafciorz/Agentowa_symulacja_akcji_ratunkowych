@@ -225,7 +225,7 @@ def main():
         "--output",
         type=str,
         default=None,
-        help="Ścieżka do pliku wyjściowego GeoJSON (domyślnie: data/trails/gorce_trails.geojson)"
+        help="Ścieżka do pliku wyjściowego GeoJSON (domyślnie: data/geo/gorce_trails.geojson)"
     )
     parser.add_argument(
         "--all-tracks",
@@ -236,7 +236,7 @@ def main():
 
     args = parser.parse_args()
 
-    output_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "trails" / "gorce_trails.geojson"
+    output_path = Path(args.output) if args.output else PROJECT_ROOT / "data" / "geo" / "gorce_trails.geojson"
     area_display = "Rejon Operacyjny Grupy Podhalańskiej GOPR - Gorce" if not args.bbox else f"Własny BBox {args.bbox}"
 
     print("=" * 80)
