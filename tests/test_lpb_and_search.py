@@ -13,7 +13,14 @@ from src.routing import (
     RescueeState,
     WeatherConditions,
 )
-from src.sar import LostPerson, SearchConfig, SearchManager
+from src.sar import (
+    DrainageSearchTactic,
+    LostPerson,
+    LostPersonSpec,
+    SearchConfig,
+    SearchManager,
+    SearchOperationContext,
+)
 
 
 def _add_edge(
@@ -341,7 +348,7 @@ def test_search_manager_detection_radius_distance_and_pod():
     assert fog_hits < day_hits
 
 
-def test_search_manager_choose_search_step_prefers_unvisited_valleys():
+def test_drainage_tactic_choose_next_node_prefers_unvisited_valleys():
     G = nx.DiGraph()
     G.add_node("Start", x_metric=0.0, y_metric=0.0, z=1000.0)
     G.add_node("VisitedValley", x_metric=0.0, y_metric=-100.0, z=900.0, near_water=True)
@@ -352,26 +359,31 @@ def test_search_manager_choose_search_step_prefers_unvisited_valleys():
     _add_edge(G, "Start", "UnvisitedValley", is_stream=True)
     _add_edge(G, "Start", "UnvisitedPeak", is_stream=False)
 
-    manager = SearchManager()
-    visited = {"Start", "VisitedValley"}
+    routing = GorceTrailRoutingService(graph=G)
+    tactic = DrainageSearchTactic(max_radius_m=1000.0)
+    ctx = SearchOperationContext(
+        lkp_node="Start",
+        spec=LostPersonSpec(category=LostPersonCategory.HIKER),
+        visited_nodes={"Start", "VisitedValley"},
+    )
 
     # Deterministyczny wybór wybiera nieodwiedzoną dolinę ze strumieniem
-    best = manager.choose_search_step("Start", lkp_node="Start", visited_nodes=visited, graph=G, rng=None)
+    best = tactic.choose_next_node("P1", "Start", context=ctx, routing_service=routing, rng=None)
     assert best == "UnvisitedValley"
 
     # Stochastyczny również omija odwiedzone i silnie preferuje dolinę względem szczytu
     rng = np.random.default_rng(55)
     choices = [
-        manager.choose_search_step("Start", lkp_node="Start", visited_nodes=visited, graph=G, rng=rng)
+        tactic.choose_next_node("P1", "Start", context=ctx, routing_service=routing, rng=rng)
         for _ in range(200)
     ]
     assert "VisitedValley" not in choices
     assert choices.count("UnvisitedValley") > choices.count("UnvisitedPeak")
 
-    # Gdy wszystkie węzły odwiedzone, nadal zwraca poprawnego sąsiada (fallback)
-    all_visited = {"Start", "VisitedValley", "UnvisitedValley", "UnvisitedPeak"}
-    fallback = manager.choose_search_step("Start", lkp_node="Start", visited_nodes=all_visited, graph=G)
-    assert fallback in {"VisitedValley", "UnvisitedValley", "UnvisitedPeak"}
+    # Gdy wszystkie węzły odwiedzone, taktyka zgłasza wyczerpanie (przełączenie TacticPipeline -> BayesianPOA)
+    ctx.visited_nodes.update({"UnvisitedValley", "UnvisitedPeak"})
+    assert tactic.is_exhausted("Start", context=ctx, routing_service=routing) is True
+    assert tactic.choose_next_node("P1", "Start", context=ctx, routing_service=routing) is None
 
 
 def test_consume_energy_move_rest_and_depletion():

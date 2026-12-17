@@ -14,7 +14,7 @@ import time
 import shutil
 import urllib.request
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import rasterio
 from rasterio.merge import merge

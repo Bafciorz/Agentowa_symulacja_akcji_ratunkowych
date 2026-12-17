@@ -162,7 +162,7 @@ def test_full_campaign_end_to_end_exports_json_csv_and_png():
 
         results = run_experiment_campaign(
             config=cfg,
-            selected_experiments=("bases", "bhp", "weather"),
+            selected_experiments=("bases", "bhp", "weather", "quads"),
             replications=2,
             num_incidents=6,
             base_seed=42,
@@ -173,36 +173,40 @@ def test_full_campaign_end_to_end_exports_json_csv_and_png():
             peak_mean=25.0,
         )
 
-        assert len(results) == 3
-        exp_bases, exp_bhp, exp_weather = results
+        assert len(results) == 4
+        exp_bases, exp_bhp, exp_weather, exp_quads = results
 
-        # Eksperyment 1 zawiera 3 warianty (Status Quo, Losowe, Zoptymalizowane)
+        # Eksperyment 1 zawiera 3 warianty (Status Quo, Losowe, Zoptymalizowane), a Eksperyment 4 zawiera 4 warianty
         assert len(exp_bases.variants) == 3
         assert len(exp_bhp.variants) == 3
         assert len(exp_weather.variants) == 4
+        assert len(exp_quads.variants) == 4
 
         # Fizyczna poprawność pogody
         summer_mean = exp_weather.get_variant("Lato (suche)").metrics["mean_response_time"].mean
         blizzard_mean = exp_weather.get_variant("Zima (zamieć)").metrics["mean_response_time"].mean
         assert blizzard_mean > summer_mean
 
-        # Sprawdzenie wygenerowanych plików JSON, CSV i 3x PNG
+        # Sprawdzenie wygenerowanych plików JSON, CSV i 4x PNG
         summary_json = out_dir / "summary.json"
         summary_csv = out_dir / "summary.csv"
         assert summary_json.exists() and summary_json.stat().st_size > 100
         assert summary_csv.exists() and summary_csv.stat().st_size > 100
 
         parsed_json = json.loads(summary_json.read_text(encoding="utf-8"))
-        assert len(parsed_json["experiments"]) == 3
+        assert len(parsed_json["experiments"]) == 4
 
         with open(summary_csv, "r", encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
-        assert len(rows) == 3 + 3 + 4  # łączna liczba wariantów we wszystkich 3 eksperymentach
+        assert len(rows) == 3 + 3 + 4 + 4  # łączna liczba wariantów we wszystkich 4 eksperymentach
+        assert "search_found_rate_mean" in rows[0]
+        assert "evacuated_count_mean" in rows[0]
 
         for png_name in (
             "exp1_bases_comparison.png",
             "exp2_patrol_policy_bhp.png",
             "exp3_weather_impact.png",
+            "exp4_quads_park_and_hike.png",
         ):
             png_path = out_dir / png_name
             assert png_path.exists() and png_path.stat().st_size > 10_000

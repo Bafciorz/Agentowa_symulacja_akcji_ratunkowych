@@ -180,6 +180,16 @@
       "sync_group_departure": true,
       "sync_group_speed": true,
       "disable_quads": true
+    },
+    "gopr_standard_quads": {
+      "min_patrol_size": 2,
+      "search_team_size": 3,
+      "stretcher_team_size": 4,
+      "allow_solo_departure": false,
+      "prefer_same_base": true,
+      "sync_group_departure": true,
+      "sync_group_speed": true,
+      "disable_quads": false
     }
   },
   "staffing": {
@@ -199,7 +209,30 @@
       "Stare_Wierchy": {"professionals": 1, "volunteers": 2, "quads": 0},
       "Kowaniec_NowyTarg": {"professionals": 1, "volunteers": 2, "quads": 0},
       "CSR_Rabka": {"professionals": 1, "volunteers": 2, "quads": 0}
+    },
+    "status_quo_quads_allocation": {
+      "Schronisko_Turbacz": {"professionals": 3, "volunteers": 0, "quads": 1},
+      "Stare_Wierchy": {"professionals": 1, "volunteers": 2, "quads": 1},
+      "Kowaniec_NowyTarg": {"professionals": 1, "volunteers": 2, "quads": 2},
+      "CSR_Rabka": {"professionals": 1, "volunteers": 2, "quads": 2}
     }
+  },
+  "search": {
+    "day_detection_radius_m": 250.0,
+    "unresponsive_day_radius_m": 120.0,
+    "fog_detection_radius_m": 100.0,
+    "flashlight_night_radius_m": 180.0,
+    "flashlight_pod_bonus": 0.15,
+    "visibility_threshold_m": 50.0,
+    "base_pod": 0.85,
+    "poa_num_samples": 48,
+    "poa_seed_offset": 10007,
+    "max_search_steps": 500
+  },
+  "dispatch": {
+    "first_responder_min_eta_gain_min": 5.0,
+    "enforce_energy_threshold": true,
+    "enforce_equipment_check": true
   },
   "simulation": {
     "default_seed": 42,

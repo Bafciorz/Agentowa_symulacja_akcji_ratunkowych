@@ -246,3 +246,80 @@ def test_disable_quads_and_simulation_runner_integration():
     )
     assert res_pairs.total_incidents == 6
     assert res_pairs.resolved_count >= 1
+
+
+def test_field_patrol_is_not_split_unsafely_during_return_or_preemption():
+    """
+    Regresja H3:
+    1. Trzyosobowa grupa STP w stanie `RETURNING` na szlaku przekierowana do `MINOR_INJURY` (needed=2)
+       nie zostawia samotnego 3. ratownika w górach — cała trójka przekierowuje się wspólnie.
+    2. Czteroosobowy zespół z wypożyczonymi quadami i noszami wywłaszczony w trakcie `EN_ROUTE` przez
+       `CRITICAL_CARDIAC` (needed=2) jest przekierowywany atomowo jako całość, zachowując kontroler quadów
+       i zwracając wszystkie zasoby po powrocie do bazy.
+    """
+    # Scenariusz 1: 3-os. STP wraca ze szlaku -> nowy wypadek LOW (needed=2)
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=3.0)
+    r1 = Rescuer(env, "STP_1", base_node=0, routing_service=routing)
+    r2 = Rescuer(env, "STP_2", base_node=0, routing_service=routing)
+    r3 = Rescuer(env, "STP_3", base_node=0, routing_service=routing)
+    disp = Dispatcher(
+        env,
+        [r1, r2, r3],
+        routing_service=routing,
+        patrol_policy=PatrolPolicy.gopr_standard(min_patrol_size=2, search_team_size=3, disable_quads=True),
+    )
+
+    inc_first = Incident("W_LOW_3", target_node=4, priority=Priority.LOW, required_rescuers=3, incident_type="MINOR_INJURY", rescue_duration=5.0)
+    inc_low = Incident("W_LOW_2", target_node=3, priority=Priority.LOW, incident_type="MINOR_INJURY", rescue_duration=5.0)
+
+    def scenario_return():
+        disp.handle_incident(inc_first)
+        # 4 krawędzie * 3 min = 12 min dojście + 5 min akcja = 17 min -> w t=18.0 wracają w 3 osoby!
+        yield env.timeout(18.0)
+        assert all(r.state == RescuerState.RETURNING for r in (r1, r2, r3))
+        disp.handle_incident(inc_low)
+        # Cała trójka przechodzi razem (nikt nie zostaje sam w górach!)
+        assert set(inc_low.assigned_rescuers) == {"STP_1", "STP_2", "STP_3"}
+        assert r1.patrol_group is r2.patrol_group is r3.patrol_group
+
+    env.process(scenario_return())
+    env.run(until=80.0)
+    assert inc_low.is_resolved is True
+    assert all(r.state == RescuerState.IDLE for r in (r1, r2, r3))
+
+    # Scenariusz 2: 4-os. patrol z 2 quadami i noszami wywłaszczony w EN_ROUTE przez CRITICAL (needed=2)
+    env2 = simpy.Environment()
+    routing2 = MockRoutingService(default_edge_time=4.0)
+    base = RescueBase("B0", "Baza 0", 49.54, 20.11, node_id=0, professionals=4, quads=2, stretchers=1, aed_units=1, has_ambulance_access=True)
+    base.reset_runtime_resources(env2)
+    team = [Rescuer(env2, f"Q{i}", routing_service=routing2, base=base, quad_speed_factor=2.0) for i in range(1, 5)]
+    disp2 = Dispatcher(
+        env2,
+        team,
+        routing_service=routing2,
+        patrol_policy=PatrolPolicy.gopr_standard(min_patrol_size=2, stretcher_team_size=4, disable_quads=False),
+    )
+
+    inc_high = Incident("W_HIGH_4", target_node=5, priority=Priority.HIGH, incident_type="MAJOR_TRAUMA", rescue_duration=5.0)
+    inc_crit = Incident("W_CRIT_2", target_node=1, priority=Priority.CRITICAL, incident_type="CRITICAL_CARDIAC", rescue_duration=5.0)
+
+    def scenario_preempt():
+        disp2.handle_incident(inc_high)
+        yield env2.timeout(2.0)
+        assert base.available_quads == 0
+        assert base.available_stretchers == 0
+        disp2.handle_incident(inc_crit)
+        # Cała 4-osobowa grupa z 2 quadami i noszami musi pozostać atomowa (nie dzielona 2+2!)
+        assert set(inc_crit.assigned_rescuers) == {"Q1", "Q2", "Q3", "Q4"}
+        assert len({id(r.patrol_group) for r in team}) == 1
+        assert team[0].active_quad_controller.checked_out_quads == 2
+
+    env2.process(scenario_preempt())
+    env2.run(until=120.0)
+    assert inc_crit.is_resolved is True
+    assert inc_high.is_resolved is True
+    assert base.available_quads == 2
+    assert base.available_stretchers == 1
+    assert base.available_aed == 1
+    assert all(r.state == RescuerState.IDLE for r in team)

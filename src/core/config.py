@@ -20,6 +20,7 @@ import networkx as nx
 import numpy as np
 
 from src.core.base import RescueBase, RescueBaseCatalog
+from src.core.dispatch import DispatchEligibilityConfig, DispatchEligibilityEvaluator
 from src.core.incident import Priority
 from src.core.patrol import PatrolPolicy
 from src.core.stochastic_generator import (
@@ -37,6 +38,7 @@ from src.core.stochastic_interface import (
     IncidentTypeSpec,
 )
 from src.routing.weather_conditions import WeatherConditions
+from src.sar.search_manager import SearchConfig, SearchManager
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -378,6 +380,7 @@ class StaffingBudgetConfig:
     volunteer_speed_factor: float = 1.05
     quad_speed_factor: float = 2.6
     status_quo_allocation: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    status_quo_quads_allocation: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.max_active_bases < 1:
@@ -416,6 +419,14 @@ class StaffingBudgetConfig:
                 }
                 for bid, spec in self.status_quo_allocation.items()
             },
+            "status_quo_quads_allocation": {
+                bid: {
+                    "professionals": int(spec.get("professionals", 0)),
+                    "volunteers": int(spec.get("volunteers", 0)),
+                    "quads": int(spec.get("quads", 0)),
+                }
+                for bid, spec in self.status_quo_quads_allocation.items()
+            },
         }
 
     @classmethod
@@ -431,6 +442,15 @@ class StaffingBudgetConfig:
             }
             for bid, spec in raw_sq.items()
         }
+        raw_sq_quads = data.get("status_quo_quads_allocation", {}) or {}
+        status_quo_quads = {
+            str(bid): {
+                "professionals": int(spec.get("professionals", 0)),
+                "volunteers": int(spec.get("volunteers", 0)),
+                "quads": int(spec.get("quads", 0)),
+            }
+            for bid, spec in raw_sq_quads.items()
+        }
         return cls(
             max_active_bases=int(data.get("max_active_bases", 4)),
             professionals=int(budget.get("professionals", data.get("professionals", 6))),
@@ -440,6 +460,118 @@ class StaffingBudgetConfig:
             volunteer_speed_factor=float(speeds.get("volunteer_speed_factor", 1.05)),
             quad_speed_factor=float(speeds.get("quad_speed_factor", 2.6)),
             status_quo_allocation=status_quo,
+            status_quo_quads_allocation=status_quo_quads,
+        )
+
+
+@dataclass(frozen=True)
+class SearchParamsConfig:
+    """Konfiguracja parametrów detekcji i poszukiwań WiSAR (mapowana na SearchConfig)."""
+
+    day_detection_radius_m: float = 250.0
+    unresponsive_day_radius_m: float = 120.0
+    fog_detection_radius_m: float = 100.0
+    flashlight_night_radius_m: float = 180.0
+    flashlight_pod_bonus: float = 0.15
+    visibility_threshold_m: float = 50.0
+    base_pod: float = 0.85
+    poa_num_samples: int = 48
+    poa_seed_offset: int = 10007
+    max_search_steps: int = 500
+
+    def __post_init__(self) -> None:
+        if (
+            self.day_detection_radius_m <= 0.0
+            or self.unresponsive_day_radius_m <= 0.0
+            or self.fog_detection_radius_m <= 0.0
+            or self.flashlight_night_radius_m <= 0.0
+        ):
+            raise ValueError("Promienie wykrywania w sekcji 'search' muszą być dodatnie.")
+        if not (0.0 <= self.base_pod <= 1.0):
+            raise ValueError(f"base_pod musi należeć do [0, 1], otrzymano: {self.base_pod}")
+        if self.flashlight_pod_bonus < 0.0:
+            raise ValueError("flashlight_pod_bonus nie może być ujemne.")
+        if self.poa_num_samples < 1:
+            raise ValueError("poa_num_samples musi wynosić co najmniej 1.")
+        if self.max_search_steps < 1:
+            raise ValueError("max_search_steps musi wynosić co najmniej 1.")
+
+    def to_search_config(self) -> SearchConfig:
+        return SearchConfig(
+            day_detection_radius_m=self.day_detection_radius_m,
+            unresponsive_day_radius_m=self.unresponsive_day_radius_m,
+            fog_detection_radius_m=self.fog_detection_radius_m,
+            flashlight_night_radius_m=self.flashlight_night_radius_m,
+            flashlight_pod_bonus=self.flashlight_pod_bonus,
+            visibility_threshold_m=self.visibility_threshold_m,
+            base_pod=self.base_pod,
+            poa_num_samples=self.poa_num_samples,
+            poa_seed_offset=self.poa_seed_offset,
+            max_search_steps=self.max_search_steps,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "day_detection_radius_m": self.day_detection_radius_m,
+            "unresponsive_day_radius_m": self.unresponsive_day_radius_m,
+            "fog_detection_radius_m": self.fog_detection_radius_m,
+            "flashlight_night_radius_m": self.flashlight_night_radius_m,
+            "flashlight_pod_bonus": self.flashlight_pod_bonus,
+            "visibility_threshold_m": self.visibility_threshold_m,
+            "base_pod": self.base_pod,
+            "poa_num_samples": self.poa_num_samples,
+            "poa_seed_offset": self.poa_seed_offset,
+            "max_search_steps": self.max_search_steps,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SearchParamsConfig":
+        return cls(
+            day_detection_radius_m=float(data.get("day_detection_radius_m", 250.0)),
+            unresponsive_day_radius_m=float(data.get("unresponsive_day_radius_m", 120.0)),
+            fog_detection_radius_m=float(data.get("fog_detection_radius_m", 100.0)),
+            flashlight_night_radius_m=float(data.get("flashlight_night_radius_m", 180.0)),
+            flashlight_pod_bonus=float(data.get("flashlight_pod_bonus", 0.15)),
+            visibility_threshold_m=float(data.get("visibility_threshold_m", 50.0)),
+            base_pod=float(data.get("base_pod", 0.85)),
+            poa_num_samples=int(data.get("poa_num_samples", 48)),
+            poa_seed_offset=int(data.get("poa_seed_offset", 10007)),
+            max_search_steps=int(data.get("max_search_steps", 500)),
+        )
+
+
+@dataclass(frozen=True)
+class DispatchParamsConfig:
+    """Konfiguracja reguł kwalifikacji patroli na szlaku (mapowana na DispatchEligibilityConfig)."""
+
+    first_responder_min_eta_gain_min: float = 5.0
+    enforce_energy_threshold: bool = True
+    enforce_equipment_check: bool = True
+
+    def __post_init__(self) -> None:
+        if self.first_responder_min_eta_gain_min < 0.0:
+            raise ValueError("first_responder_min_eta_gain_min nie może być ujemne.")
+
+    def to_eligibility_config(self) -> DispatchEligibilityConfig:
+        return DispatchEligibilityConfig(
+            first_responder_min_eta_gain_min=self.first_responder_min_eta_gain_min,
+            enforce_energy_threshold=self.enforce_energy_threshold,
+            enforce_equipment_check=self.enforce_equipment_check,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "first_responder_min_eta_gain_min": self.first_responder_min_eta_gain_min,
+            "enforce_energy_threshold": self.enforce_energy_threshold,
+            "enforce_equipment_check": self.enforce_equipment_check,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "DispatchParamsConfig":
+        return cls(
+            first_responder_min_eta_gain_min=float(data.get("first_responder_min_eta_gain_min", 5.0)),
+            enforce_energy_threshold=bool(data.get("enforce_energy_threshold", True)),
+            enforce_equipment_check=bool(data.get("enforce_equipment_check", True)),
         )
 
 
@@ -545,6 +677,8 @@ class SimulationConfig:
     patrol_profiles: Dict[str, PatrolPolicy]
     staffing: StaffingBudgetConfig
     simulation: SimulationParamsConfig
+    search: SearchParamsConfig = field(default_factory=SearchParamsConfig)
+    dispatch: DispatchParamsConfig = field(default_factory=DispatchParamsConfig)
 
     def __post_init__(self) -> None:
         if not self.incident_types:
@@ -608,6 +742,8 @@ class SimulationConfig:
 
         staffing = StaffingBudgetConfig.from_dict(data.get("staffing", {}) or {})
         sim_params = SimulationParamsConfig.from_dict(data.get("simulation", {}) or {})
+        search_params = SearchParamsConfig.from_dict(data.get("search", {}) or {})
+        dispatch_params = DispatchParamsConfig.from_dict(data.get("dispatch", {}) or {})
 
         return cls(
             metadata=metadata,
@@ -621,6 +757,8 @@ class SimulationConfig:
             patrol_profiles=patrol_profiles,
             staffing=staffing,
             simulation=sim_params,
+            search=search_params,
+            dispatch=dispatch_params,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -640,6 +778,8 @@ class SimulationConfig:
                 name: _patrol_policy_to_dict(p) for name, p in self.patrol_profiles.items()
             },
             "staffing": self.staffing.to_dict(),
+            "search": self.search.to_dict(),
+            "dispatch": self.dispatch.to_dict(),
             "simulation": self.simulation.to_dict(),
         }
 
@@ -733,6 +873,50 @@ class SimulationConfig:
             max_active_bases=self.staffing.max_active_bases,
             clamp=clamp,
         )
+
+    def build_status_quo_quads_bases(
+        self,
+        catalog: Optional[RescueBaseCatalog] = None,
+        clamp: bool = False,
+    ) -> List[RescueBase]:
+        """
+        Buduje wariant Status Quo z quadami ATV w garażach baz (do eksperymentu Park & Hike).
+        Jeśli sekcja `status_quo_quads_allocation` jest pusta, kopiuje `status_quo_allocation`
+        z przydziałem 1 quada na każdą bazę z `allow_quads=True`.
+        """
+        cat = catalog or self.load_base_catalog()
+        if self.staffing.status_quo_quads_allocation:
+            spec_map = self.staffing.status_quo_quads_allocation
+        else:
+            spec_map = {
+                bid: {
+                    "professionals": int(spec.get("professionals", 0)),
+                    "volunteers": int(spec.get("volunteers", 0)),
+                    "quads": 1 if cat[bid].allow_quads and cat[bid].max_quads >= 1 else 0,
+                }
+                for bid, spec in self.staffing.status_quo_allocation.items()
+            }
+        return cat.build_configuration(
+            staffing_by_base=spec_map,
+            max_active_bases=self.staffing.max_active_bases,
+            clamp=clamp,
+        )
+
+    def build_search_config(self) -> SearchConfig:
+        """Buduje obiekt SearchConfig z sekcji `search` w pliku JSON."""
+        return self.search.to_search_config()
+
+    def build_search_manager(self) -> SearchManager:
+        """Buduje SearchManager skonfigurowany parametrami z pliku JSON."""
+        return SearchManager(config=self.build_search_config())
+
+    def build_dispatch_eligibility_config(self) -> DispatchEligibilityConfig:
+        """Buduje DispatchEligibilityConfig z sekcji `dispatch` w pliku JSON."""
+        return self.dispatch.to_eligibility_config()
+
+    def build_dispatch_eligibility_evaluator(self) -> DispatchEligibilityEvaluator:
+        """Buduje DispatchEligibilityEvaluator skonfigurowany parametrami z pliku JSON."""
+        return DispatchEligibilityEvaluator(config=self.build_dispatch_eligibility_config())
 
     def validate_staffing_against_budget(self, bases: Sequence[RescueBase]) -> List[str]:
         """

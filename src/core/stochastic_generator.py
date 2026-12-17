@@ -8,6 +8,7 @@ Architektura oparta na Wzorcu Strategii (Strategy Pattern) i wstrzykiwaniu zale�
 - StochasticIncidentGenerator: fasada łącząca strategie w spójny strumień zdarzeń SimPy
 """
 
+from dataclasses import replace
 import json
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Sequence, Tuple, Union, Callable
@@ -25,6 +26,10 @@ from src.core.stochastic_interface import (
     AbstractArrivalProcess,
     AbstractIncidentTypeSampler,
     AbstractSpatialSampler
+)
+from src.sar.coordination.lost_person_spec import (
+    AbstractLostPersonProfileSampler,
+    ISRIDLostPersonProfileSampler,
 )
 
 
@@ -516,6 +521,7 @@ class StochasticIncidentGenerator:
         arrival_process: Optional[AbstractArrivalProcess] = None,
         spatial_sampler: Optional[AbstractSpatialSampler] = None,
         type_sampler: Optional[AbstractIncidentTypeSampler] = None,
+        lost_person_sampler: Optional[AbstractLostPersonProfileSampler] = None,
         seed: Optional[int] = None,
         # Argumenty kompatybilności wstecznej:
         risk_model: Optional[GOPRHistoricalRiskModel] = None,
@@ -548,6 +554,11 @@ class StochasticIncidentGenerator:
             self.type_sampler = type_sampler
         else:
             self.type_sampler = GOPRTriageSampler.default_gopr(custom_weights=category_weights)
+
+        # 4. Oś profili osób zaginionych WiSAR (ISRID)
+        self.lost_person_sampler: AbstractLostPersonProfileSampler = (
+            lost_person_sampler if lost_person_sampler is not None else ISRIDLostPersonProfileSampler()
+        )
 
         self.incident_counter = 0
 
@@ -584,7 +595,22 @@ class StochasticIncidentGenerator:
         if incident_id is None:
             incident_id = f"W_{self.incident_counter:03d}_{type_spec.category_code}_{str(loc_node)[:8]}"
 
-        # 5. Tworzenie obiektu Incident
+        # 5. Profil osoby zaginionej dla zgłoszeń WiSAR (SEARCH)
+        lost_person_spec = None
+        if str(type_spec.name).upper() == "SEARCH":
+            lost_person_spec = self.lost_person_sampler.sample_profile(
+                sim_time_minutes=sim_time_minutes,
+                rng=self.rng,
+            )
+            if type_spec.report_delay_sampler is not None:
+                final_report_delay = report_delay
+                lost_person_spec = replace(lost_person_spec, report_delay_min=final_report_delay)
+            else:
+                final_report_delay = float(lost_person_spec.report_delay_min)
+        else:
+            final_report_delay = report_delay
+
+        # 6. Tworzenie obiektu Incident
         return Incident(
             incident_id=incident_id,
             target_node=loc_node,
@@ -594,7 +620,8 @@ class StochasticIncidentGenerator:
             created_at=sim_time_minutes,
             incident_type=type_spec.name,
             description=type_spec.description,
-            report_delay_min=report_delay,
+            report_delay_min=final_report_delay,
+            lost_person_spec=lost_person_spec,
         )
 
 
