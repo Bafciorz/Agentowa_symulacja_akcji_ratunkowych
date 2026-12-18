@@ -158,35 +158,59 @@ def test_astar_quad_restrictions_trails_off_path_slopes_and_water():
     G.add_node("GentleMeadow", x_metric=170.0, y_metric=0.0, z=768.0)
     G.add_node("SteepRavine", x_metric=170.0, y_metric=60.0, z=805.0)
     G.add_node("StreamBed", x_metric=170.0, y_metric=-60.0, z=758.0)
+    G.add_node("OneWayTrap", x_metric=230.0, y_metric=0.0, z=762.0)
 
-    # Stromy szlak (~31°), ale on_path=True -> quad_accessible=True
+    # Stromy szlak (~31°), ale on_path=True -> quad_accessible=True (dwukierunkowy)
     G.add_edge("Base", "PeakTrail", distance_2d=100.0, elevation_change=60.0, slope_degrees=30.96, on_path=True, edge_type="trail", eta_roughness=1.0)
-    # Łagodna polana poza szlakiem (~6.5° <= 15°) -> quad_accessible=True
+    G.add_edge("PeakTrail", "Base", distance_2d=100.0, elevation_change=-60.0, slope_degrees=-30.96, on_path=True, edge_type="trail", eta_roughness=1.0)
+    # Łagodna polana poza szlakiem (~6.5° <= 15°) -> quad_accessible=True (ślepa polana, ale z powrotem!)
     G.add_edge("PeakTrail", "GentleMeadow", distance_2d=70.0, elevation_change=8.0, slope_degrees=6.52, on_path=False, edge_type="connector", eta_roughness=2.0)
+    G.add_edge("GentleMeadow", "PeakTrail", distance_2d=70.0, elevation_change=-8.0, slope_degrees=-6.52, on_path=False, edge_type="connector", eta_roughness=2.0)
     # Stromy żleb poza szlakiem (~26° > 15°) -> quad_accessible=False
     G.add_edge("PeakTrail", "SteepRavine", distance_2d=92.0, elevation_change=45.0, slope_degrees=26.06, on_path=False, edge_type="terrain", eta_roughness=2.5)
+    G.add_edge("SteepRavine", "PeakTrail", distance_2d=92.0, elevation_change=-45.0, slope_degrees=-26.06, on_path=False, edge_type="terrain", eta_roughness=2.5)
     # Koryto potoku mimo łagodnego kąta (~1.2°) -> quad_accessible=False
     G.add_edge("PeakTrail", "StreamBed", distance_2d=92.0, elevation_change=-2.0, slope_degrees=-1.25, on_path=False, edge_type="stream", is_stream=True, eta_roughness=2.5)
+    G.add_edge("StreamBed", "PeakTrail", distance_2d=92.0, elevation_change=2.0, slope_degrees=1.25, on_path=False, edge_type="stream", is_stream=True, eta_roughness=2.5)
+    # Jednostronna pułapka (da się zjechać GentleMeadow -> OneWayTrap, brak krawędzi powrotnej!) -> węzeł ma quad_accessible=False
+    G.add_edge("GentleMeadow", "OneWayTrap", distance_2d=60.0, elevation_change=-6.0, slope_degrees=-5.71, on_path=False, edge_type="terrain", eta_roughness=2.0)
 
     routing = TerrainRoutingService(G)
 
-    # 1. Szlak (nawet stromy) oraz łagodne zejście poza szlak (<= 15°) są przejezdne dla quada
+    # 1. Szlak (nawet stromy) oraz dwukierunkowa ślepa polana (<= 15°) mają flagę węzła quad_accessible=True
     assert routing.is_quad_accessible("Base", "PeakTrail") is True
     assert routing.get_path("Base", "PeakTrail", is_quad=True) == ["Base", "PeakTrail"]
     assert routing.is_quad_accessible("Base", "GentleMeadow") is True
     assert routing.get_path("Base", "GentleMeadow", is_quad=True) == ["Base", "PeakTrail", "GentleMeadow"]
+    assert G.nodes["Base"]["quad_accessible"] is True
+    assert G.nodes["PeakTrail"]["quad_accessible"] is True
+    assert G.nodes["GentleMeadow"]["quad_accessible"] is True
 
     # 2. Stromy teren poza szlakiem (> 15°) jest dostępny pieszo, ale zablokowany dla quada
     assert routing.get_path("Base", "SteepRavine", is_quad=False) == ["Base", "PeakTrail", "SteepRavine"]
     assert routing.is_quad_accessible("Base", "SteepRavine") is False
+    assert G.nodes["SteepRavine"]["quad_accessible"] is False
     with pytest.raises(nx.NetworkXNoPath):
         routing.get_path("Base", "SteepRavine", is_quad=True)
 
     # 3. Koryto potoku (is_stream=True) jest dostępne pieszo, ale zablokowane dla quada
     assert routing.get_path("Base", "StreamBed", is_quad=False) == ["Base", "PeakTrail", "StreamBed"]
     assert routing.is_quad_accessible("Base", "StreamBed") is False
+    assert G.nodes["StreamBed"]["quad_accessible"] is False
     with pytest.raises(nx.NetworkXNoPath):
         routing.get_path("Base", "StreamBed", is_quad=True)
+
+    # 4. Jednostronna pułapka bez wyjazdu jest odrzucana przez flagę węzła (brak uwięzienia quada), ale dostępna pieszo
+    assert G.nodes["OneWayTrap"]["quad_accessible"] is False
+    assert routing.is_quad_accessible("Base", "OneWayTrap") is False
+    with pytest.raises(nx.NetworkXNoPath):
+        routing.get_path("Base", "OneWayTrap", is_quad=True)
+    assert routing.get_path("Base", "OneWayTrap", is_quad=False) == [
+        "Base",
+        "PeakTrail",
+        "GentleMeadow",
+        "OneWayTrap",
+    ]
 
 
 def test_precompute_edge_constant_and_legacy_equivalence():
@@ -354,9 +378,13 @@ def test_prune_disconnected_quad_islands_from_trail_network():
     # Szlak oraz połączona z nim polana zachowują quad_accessible=True
     assert G["T0"]["T1"]["quad_accessible"] is True
     assert G["T1"]["M_Near"]["quad_accessible"] is True
-    # Odcięta wyspa ma teraz wyzerowane quad_accessible=False w obu kierunkach
+    # Odcięta wyspa ma teraz wyzerowane quad_accessible=False na krawędziach i węzłach
     assert G["Island_A"]["Island_B"]["quad_accessible"] is False
     assert G["Island_B"]["Island_A"]["quad_accessible"] is False
+    assert G.nodes["T0"]["quad_accessible"] is True
+    assert G.nodes["M_Near"]["quad_accessible"] is True
+    assert G.nodes["Island_A"]["quad_accessible"] is False
+    assert G.nodes["Island_B"]["quad_accessible"] is False
 
     routing = TerrainRoutingService(G)
     assert G.graph.get("quad_single_component") is True

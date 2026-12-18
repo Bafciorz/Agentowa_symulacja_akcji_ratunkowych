@@ -309,6 +309,7 @@ def run_experiment_campaign(
     peak_mean: Optional[float] = None,
     off_peak_mean: Optional[float] = None,
     verbose: bool = False,
+    show_progress: bool = True,
 ) -> List[ExperimentResult]:
     """
     Programowy punkt wejścia kampanii Monte Carlo.
@@ -362,10 +363,17 @@ def run_experiment_campaign(
         fitness_fn=fitness_fn,
         metrics=metrics,
         verbose=verbose,
+        show_progress=show_progress,
     )
 
     results: List[ExperimentResult] = []
-    for scenario in scenarios:
+    total_scenarios = len(scenarios)
+    for scen_idx, scenario in enumerate(scenarios, start=1):
+        if show_progress and total_scenarios > 1:
+            print(
+                f"\n==================== KAMPANIA: SCENARIUSZ {scen_idx}/{total_scenarios} ====================",
+                flush=True,
+            )
         res = runner.run_scenario(
             scenario=scenario,
             replications=replications,
@@ -469,6 +477,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help="Włącza szczegółowe logi przebiegu SimPy (uwaga: dużo tekstu przy wielu replikacjach).",
     )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        default=False,
+        help="Wycisza bieżące komunikaty postępu replikacji w terminalu.",
+    )
     return parser.parse_args(argv)
 
 
@@ -490,6 +504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         generate_plots=not args.no_plots,
         fitness_fn=fitness_fn,
         verbose=args.verbose,
+        show_progress=not args.quiet,
     )
 
 

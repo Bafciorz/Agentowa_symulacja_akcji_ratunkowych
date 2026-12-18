@@ -107,6 +107,7 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
 
         all_ok = True
         max_est_kj = 0.0
+        profile_kj_cache: dict[tuple[object, ...], float] = {}
 
         for rescuer in unit:
             tracker = getattr(rescuer, "energy_tracker", None)
@@ -184,23 +185,41 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
             )
             parked_node = qc.parked_at_node if qc is not None else None
 
-            est_kj = self.energy_estimator.estimate_full_mission_kj(
-                start_node=rescuer.current_node,
-                target_node=incident.target_node,
-                home_base_node=rescuer.base_node,
-                routing_service=routing_service,
-                rescue_duration_min=float(incident.rescue_duration),
-                foot_speed_factor=eff_foot_speed,
-                outbound_load_kg=outbound_load_kg,
-                on_scene_mode=on_scene_mode,
-                handoff_base_node=handoff_base_node,
-                evacuation_load_kg=evacuation_load_kg,
-                evacuation_speed_factor=evacuation_speed_factor,
-                weather=weather,
-                is_quad_mounted=is_mounted,
-                quad_speed_factor=float(getattr(rescuer, "quad_speed_factor", 2.6)),
-                parked_quad_node=parked_node,
+            quad_speed = float(getattr(rescuer, "quad_speed_factor", 2.6))
+            profile_key = (
+                rescuer.current_node,
+                rescuer.base_node,
+                round(eff_foot_speed, 6),
+                round(outbound_load_kg, 4),
+                handoff_base_node,
+                round(evacuation_load_kg, 4) if evacuation_load_kg is not None else None,
+                round(evacuation_speed_factor, 6) if evacuation_speed_factor is not None else None,
+                is_mounted,
+                round(quad_speed, 4),
+                parked_node,
             )
+            cached_est = profile_kj_cache.get(profile_key)
+            if cached_est is not None:
+                est_kj = cached_est
+            else:
+                est_kj = self.energy_estimator.estimate_full_mission_kj(
+                    start_node=rescuer.current_node,
+                    target_node=incident.target_node,
+                    home_base_node=rescuer.base_node,
+                    routing_service=routing_service,
+                    rescue_duration_min=float(incident.rescue_duration),
+                    foot_speed_factor=eff_foot_speed,
+                    outbound_load_kg=outbound_load_kg,
+                    on_scene_mode=on_scene_mode,
+                    handoff_base_node=handoff_base_node,
+                    evacuation_load_kg=evacuation_load_kg,
+                    evacuation_speed_factor=evacuation_speed_factor,
+                    weather=weather,
+                    is_quad_mounted=is_mounted,
+                    quad_speed_factor=quad_speed,
+                    parked_quad_node=parked_node,
+                )
+                profile_kj_cache[profile_key] = est_kj
             max_est_kj = max(max_est_kj, est_kj)
 
             if not tracker.can_afford_kj(now_min, est_kj):

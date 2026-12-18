@@ -33,7 +33,7 @@ class TerrainRoutingService(AbstractRoutingService):
     MAX_BASE_SPEED_M_PER_MIN: float = 85.0
     MAX_OFF_PATH_QUAD_SLOPE_DEGREES: float = 15.0
     MAX_OFF_PATH_QUAD_FOREST_DENSITY: float = 0.35
-    PATH_CACHE_MAXSIZE: int = 50000
+    PATH_CACHE_MAXSIZE: int = 300000
 
     def __init__(
         self,
@@ -59,7 +59,14 @@ class TerrainRoutingService(AbstractRoutingService):
             float(max_quad_slope_deg) if max_quad_slope_deg is not None else self.MAX_OFF_PATH_QUAD_SLOPE_DEGREES
         )
         self.weather: WeatherConditions = default_weather if default_weather is not None else WeatherConditions()
+        self._cache_generation: int = 0
+        self._coords_xy: Dict[Any, Tuple[float, float]] = {}
+        self._coords_xyz: Dict[Any, Tuple[float, float, float]] = {}
+        self._coords_indexed_nodes: int = -1
+        self._quad_nodes: set[Any] = set()
+        self._quad_indexed_signature: Tuple[int, int] = (-1, -1)
         self._find_path_cached = lru_cache(maxsize=self.PATH_CACHE_MAXSIZE)(self._compute_astar_path)
+        self._path_stats_cached = lru_cache(maxsize=self.PATH_CACHE_MAXSIZE)(self._compute_path_time_stats)
 
     def _validate_and_get_edge(self, u: Union[int, str], v: Union[int, str]) -> Dict[str, Any]:
         """Sprawdza istnienie węzłów u, v oraz krawędzi u -> v."""
@@ -177,7 +184,7 @@ class TerrainRoutingService(AbstractRoutingService):
             off_path_factor=off_path_factor,
             steep_slope_factor=steep_slope_factor,
         )
-        self._find_path_cached.cache_clear()
+        self.clear_path_cache()
         return val
 
     def precompute_all_edges(
@@ -210,7 +217,7 @@ class TerrainRoutingService(AbstractRoutingService):
                 steep_slope_factor=steep_slope_factor,
             )
             count += 1
-        self._find_path_cached.cache_clear()
+        self.clear_path_cache()
         return count
 
     def get_edge_travel_time(
@@ -321,35 +328,66 @@ class TerrainRoutingService(AbstractRoutingService):
         edge_data[self.QUAD_ACCESSIBLE_ATTR] = result
         return result
 
-    def _has_quad_endpoints(
-        self,
-        origin: Union[int, str],
-        destination: Union[int, str],
-    ) -> bool:
+    def _ensure_quad_nodes_index(self) -> set[Any]:
         """
-        Sprawdza lokalnie w O(1), czy z węzła origin wychodzi choć jedna krawędź przejezdna dla quada
-        oraz czy do węzła destination wchodzi choć jedna krawędź przejezdna dla quada.
+        Buduje i synchronizuje zbiór węzłów przejezdnych dla quada (`quad_accessible == True` na węźle).
+
+        Węzeł uznajemy za dostępny dla quada wyłącznie wtedy, gdy posiada co najmniej jedną przejezdną
+        krawędź wchodzącą ORAZ co najmniej jedną przejezdną krawędź wychodzącą (eliminacja jednostronnych
+        pułapek bez możliwości powrotu pojazdu do bazy). Dla starszych grafów `.pkl` lub ręcznych grafów
+        testowych bez atrybutu na węzłach wylicza i zapisuje flagę `quad_accessible` na każdym węźle.
         """
+        sig = (self.graph.number_of_nodes(), self.graph.number_of_edges())
+        if self._quad_indexed_signature == sig:
+            return self._quad_nodes
+
         quad_attr = self.QUAD_ACCESSIBLE_ATTR
+        nodes_view = self.graph.nodes(data=True)
+        if sig[0] > 0 and all(quad_attr in nd for _, nd in nodes_view):
+            valid_nodes = {nid for nid, nd in nodes_view if bool(nd.get(quad_attr))}
+        else:
+            out_quad: set[Any] = set()
+            in_quad: set[Any] = set()
+            for u_nbr, v_nbr, ed in self.graph.edges(data=True):
+                qa = ed.get(quad_attr)
+                if qa is None:
+                    qa = self._compute_and_store_quad_accessible(u_nbr, v_nbr, ed)
+                if qa:
+                    out_quad.add(u_nbr)
+                    in_quad.add(v_nbr)
+            valid_nodes = out_quad & in_quad
+            for nid, nd in nodes_view:
+                nd[quad_attr] = nid in valid_nodes
 
-        has_out_quad = False
-        for _, v_nbr, ed in self.graph.out_edges(origin, data=True):
-            qa = ed.get(quad_attr)
-            if qa is None:
-                qa = self._compute_and_store_quad_accessible(origin, v_nbr, ed)
-            if qa:
-                has_out_quad = True
-                break
-        if not has_out_quad:
-            return False
+        self._quad_nodes = valid_nodes
+        self._quad_indexed_signature = sig
+        return self._quad_nodes
 
-        for u_nbr, _, ed in self.graph.in_edges(destination, data=True):
-            qa = ed.get(quad_attr)
-            if qa is None:
-                qa = self._compute_and_store_quad_accessible(u_nbr, destination, ed)
-            if qa:
-                return True
-        return False
+    @property
+    def quad_accessible_nodes(self) -> set[Any]:
+        """Zwraca zbiór węzłów grafu posiadających dwukierunkową dostępność dla quada (O(1) po indeksacji)."""
+        return self._ensure_quad_nodes_index()
+
+    def _ensure_coords_index(self) -> None:
+        """
+        Buduje płaski słownik współrzędnych metrycznych węzłów (x, y) oraz (x, y, z),
+        eliminując narzut `self.graph.nodes[u]` (NetworkX NodeView) wewnątrz heurystyki A*.
+        """
+        n_count = self.graph.number_of_nodes()
+        if self._coords_indexed_nodes == n_count:
+            return
+        xy_map: Dict[Any, Tuple[float, float]] = {}
+        xyz_map: Dict[Any, Tuple[float, float, float]] = {}
+        for nid, ndata in self.graph.nodes(data=True):
+            if "x_metric" in ndata and "y_metric" in ndata:
+                xm = float(ndata["x_metric"])
+                ym = float(ndata["y_metric"])
+                xy_map[nid] = (xm, ym)
+                if "z" in ndata:
+                    xyz_map[nid] = (xm, ym, float(ndata["z"]))
+        self._coords_xy = xy_map
+        self._coords_xyz = xyz_map
+        self._coords_indexed_nodes = n_count
 
     def _compute_astar_path(
         self,
@@ -361,49 +399,70 @@ class TerrainRoutingService(AbstractRoutingService):
         if origin == destination:
             return (origin,)
 
-        nodes = self.graph.nodes
-        dest_data = nodes[destination]
-        use_coords = "x_metric" in dest_data and "y_metric" in dest_data
-        dest_x = float(dest_data["x_metric"]) if use_coords else 0.0
-        dest_y = float(dest_data["y_metric"]) if use_coords else 0.0
-        has_dest_z = use_coords and ("z" in dest_data)
-        dest_z = float(dest_data["z"]) if has_dest_z else 0.0
+        self._ensure_coords_index()
+        dest_xyz = self._coords_xyz.get(destination)
+        dest_xy = self._coords_xy.get(destination)
         inv_max_speed = 1.0 / self.MAX_BASE_SPEED_M_PER_MIN
         hypot = math.hypot
 
-        def heuristic(u: Any, _v: Any) -> float:
-            if not use_coords:
+        if dest_xyz is not None:
+            dest_x, dest_y, dest_z = dest_xyz
+            xyz_get = self._coords_xyz.get
+            xy_get = self._coords_xy.get
+
+            def heuristic(u: Any, _v: Any) -> float:
+                pt3 = xyz_get(u)
+                if pt3 is not None:
+                    return hypot(pt3[0] - dest_x, pt3[1] - dest_y, pt3[2] - dest_z) * inv_max_speed
+                pt2 = xy_get(u)
+                if pt2 is not None:
+                    return hypot(pt2[0] - dest_x, pt2[1] - dest_y) * inv_max_speed
                 return 0.0
-            nu = nodes[u]
-            if "x_metric" not in nu or "y_metric" not in nu:
+
+        elif dest_xy is not None:
+            dest_x, dest_y = dest_xy
+            xy_get = self._coords_xy.get
+
+            def heuristic(u: Any, _v: Any) -> float:
+                pt2 = xy_get(u)
+                if pt2 is not None:
+                    return hypot(pt2[0] - dest_x, pt2[1] - dest_y) * inv_max_speed
                 return 0.0
-            dx = float(nu["x_metric"]) - dest_x
-            dy = float(nu["y_metric"]) - dest_y
-            if has_dest_z and "z" in nu:
-                return hypot(dx, dy, float(nu["z"]) - dest_z) * inv_max_speed
-            return hypot(dx, dy) * inv_max_speed
+
+        else:
+            def heuristic(_u: Any, _v: Any) -> float:
+                return 0.0
 
         const_attr = self.EDGE_CONSTANT_ATTR
-        quad_attr = self.QUAD_ACCESSIBLE_ATTR
+        compute_const = self._compute_and_store_edge_constant
 
-        if is_quad and not self._has_quad_endpoints(origin, destination):
-            raise nx.NetworkXNoPath(f"Brak przejazdu dla quada pomiędzy '{origin}' a '{destination}'.")
+        if is_quad:
+            quad_nodes = self._ensure_quad_nodes_index()
+            if origin not in quad_nodes or destination not in quad_nodes:
+                raise nx.NetworkXNoPath(f"Brak przejazdu dla quada pomiędzy '{origin}' a '{destination}'.")
+            quad_attr = self.QUAD_ACCESSIBLE_ATTR
+            compute_qa = self._compute_and_store_quad_accessible
 
-        def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
-            if is_quad:
+            def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
+                if v not in quad_nodes:
+                    return None
                 qa = data.get(quad_attr)
                 if qa is not None:
                     if not qa:
                         return None
-                elif not self._compute_and_store_quad_accessible(u, v, data):
+                elif not compute_qa(u, v, data):
                     return None
-            elif data.get("edge_type") in ("river", "water_body"):
-                return None
+                val = data.get(const_attr)
+                return val if val is not None else compute_const(u, v, data)
 
-            val = data.get(const_attr)
-            if val is not None:
-                return float(val)
-            return self._compute_and_store_edge_constant(u, v, data)
+        else:
+            blocked_water = ("river", "water_body")
+
+            def edge_weight(u: Any, v: Any, data: Dict[str, Any]) -> Optional[float]:
+                if data.get("edge_type") in blocked_water:
+                    return None
+                val = data.get(const_attr)
+                return val if val is not None else compute_const(u, v, data)
 
         path = nx.astar_path(
             self.graph,
@@ -414,9 +473,63 @@ class TerrainRoutingService(AbstractRoutingService):
         )
         return tuple(path)
 
+    def _compute_path_time_stats(
+        self,
+        origin: Union[int, str],
+        destination: Union[int, str],
+        is_quad: bool = False,
+    ) -> Tuple[float, float, Tuple[Tuple[float, float], ...]]:
+        """
+        Prekomputuje statyczne parametry czasowe całej ścieżki A* (pod @lru_cache):
+        - `sum_const`: suma `edge_time_constant_min` po wszystkich krawędziach ścieżki,
+        - `cap_threshold`: próg `max(edge_const / (dist_3d / 3.0))`, powyżej którego żadna krawędź
+          nie wpada w ograniczenie prędkości minimalnej 0.05 m/s -> czas całej ścieżki liczy się w O(1),
+        - `pairs`: krotka `(edge_const, max_time_min)` używana wyłącznie w ekstremalnych warunkach pogodowych.
+        """
+        path = self._find_path_cached(origin, destination, is_quad)
+        if len(path) <= 1:
+            return 0.0, 0.0, ()
+
+        const_attr = self.EDGE_CONSTANT_ATTR
+        adj = self.graph._adj
+        sum_const = 0.0
+        cap_threshold = 0.0
+        pairs: List[Tuple[float, float]] = []
+
+        for i in range(len(path) - 1):
+            u = path[i]
+            v = path[i + 1]
+            edge_data = adj[u][v]
+            edge_const = edge_data.get(const_attr)
+            if edge_const is None:
+                c_val = float(self._compute_and_store_edge_constant(u, v, edge_data))
+            else:
+                c_val = float(edge_const)
+
+            if "distance_3d" in edge_data:
+                dist_3d = float(edge_data["distance_3d"])
+            else:
+                _, _, dist_3d, _ = self._extract_geometry(u, v, edge_data)
+
+            max_t = dist_3d / 3.0
+            sum_const += c_val
+            if max_t > 0.0:
+                ratio = c_val / max_t
+                if ratio > cap_threshold:
+                    cap_threshold = ratio
+            else:
+                cap_threshold = math.inf
+            pairs.append((c_val, max_t))
+
+        return sum_const, cap_threshold, tuple(pairs)
+
     def clear_path_cache(self) -> None:
-        """Czyści pamięć podręczną (@lru_cache) wyznaczonych ścieżek A*."""
+        """Czyści pamięć podręczną (@lru_cache) wyznaczonych ścieżek A* i ich sum czasowych."""
         self._find_path_cached.cache_clear()
+        self._path_stats_cached.cache_clear()
+        self._coords_indexed_nodes = -1
+        self._quad_indexed_signature = (-1, -1)
+        self._cache_generation += 1
 
     def is_quad_accessible(
         self,
@@ -425,13 +538,15 @@ class TerrainRoutingService(AbstractRoutingService):
     ) -> bool:
         """
         Sprawdza, czy istnieje przejezdna dla quada trasa pomiędzy origin a destination.
-        Dla grafu z oczyszczonymi wyspami (quad_single_component=True) działa całkowicie w O(1) bez A*.
+        Wykorzystuje flagę węzłową `quad_accessible` (zbiór `_quad_nodes` w O(1)); dla grafu
+        z oczyszczonymi wyspami (quad_single_component=True) działa całkowicie w O(1) bez A*.
         """
         if origin not in self.graph or destination not in self.graph:
             return False
         if origin == destination:
             return True
-        if not self._has_quad_endpoints(origin, destination):
+        quad_nodes = self._ensure_quad_nodes_index()
+        if origin not in quad_nodes or destination not in quad_nodes:
             return False
         if self.graph.graph.get("quad_single_component"):
             return True
@@ -478,21 +593,37 @@ class TerrainRoutingService(AbstractRoutingService):
         if origin == destination:
             return 0.0
 
-        path = self._find_path_cached(origin, destination, bool(is_quad))
-        if len(path) <= 1:
+        if kwargs.get("edge_constant") is not None:
+            path = self._find_path_cached(origin, destination, bool(is_quad))
+            if len(path) <= 1:
+                return 0.0
+            total_time = 0.0
+            for u, v in zip(path[:-1], path[1:]):
+                total_time += self.get_edge_travel_time(
+                    u,
+                    v,
+                    weather=weather,
+                    speed_factor=speed_factor,
+                    is_quad=is_quad,
+                    **kwargs,
+                )
+            return total_time
+
+        sum_const, cap_threshold, pairs = self._path_stats_cached(origin, destination, bool(is_quad))
+        if not pairs:
             return 0.0
 
-        total_time = 0.0
-        for u, v in zip(path[:-1], path[1:]):
-            total_time += self.get_edge_travel_time(
-                u,
-                v,
-                weather=weather,
-                speed_factor=speed_factor,
-                is_quad=is_quad,
-                **kwargs,
-            )
-        return total_time
+        active_weather = weather if weather is not None else self.weather
+        k_env = active_weather.env_modifier if active_weather is not None else 1.0
+        total_modifier = k_env * max(speed_factor, 1e-6)
+
+        if total_modifier <= 0.0:
+            return sum(max_t for _, max_t in pairs)
+        if total_modifier >= cap_threshold:
+            return sum_const / total_modifier
+
+        inv_mod = 1.0 / total_modifier
+        return sum(min(c_e * inv_mod, max_t) for c_e, max_t in pairs)
 
     # Alias dla zachowania zgodności
     get_travel_time = get_total_time

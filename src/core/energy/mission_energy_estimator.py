@@ -4,7 +4,8 @@ Serwis estymacji kosztu energetycznego odcinków, ścieżek i pełnych misji (`M
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from collections import OrderedDict
+from typing import Any, Optional, Sequence, Tuple
 
 from src.core.energy.energy_interface import (
     AbstractMissionEnergyEstimator,
@@ -26,6 +27,8 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
     płaskiej geometrii dla abstrakcyjnych serwisów testowych `MockRoutingService` bez grafu `nx.DiGraph`).
     """
 
+    MAX_ROUTE_ENERGY_CACHE_SIZE: int = 131072
+
     def __init__(
         self,
         metabolic_model: Optional[AbstractRescuerMetabolicModel] = None,
@@ -33,6 +36,7 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
     ) -> None:
         self.metabolic_model: AbstractRescuerMetabolicModel = metabolic_model or PandolfRescuerMetabolicModel()
         self.quad_route_planner: AbstractQuadRoutePlanner = quad_route_planner or QuadRoutePlanner()
+        self._route_kj_cache: "OrderedDict[Tuple[Any, ...], float]" = OrderedDict()
 
     def _resolve_edge_geometry(
         self,
@@ -168,6 +172,78 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                     return [origin]
             return [origin]
 
+    def _estimate_cached_route_kj(
+        self,
+        origin: NodeId,
+        destination: NodeId,
+        routing_service: AbstractRoutingService,
+        speed_factor: float,
+        total_load_kg: float,
+        is_quad_mounted: bool = False,
+        weather: Optional[WeatherConditions] = None,
+    ) -> float:
+        """
+        Wylicza koszt energetyczny [kJ] najkrótszej trasy `origin -> destination` z pamięcią podręczną LRU
+        dla serwisów grafowych (eliminuje wielokrotne sumowanie setek krawędzi Pandolfa dla tych samych par).
+        """
+        if origin == destination:
+            return 0.0
+
+        eff_speed = max(float(speed_factor), 1e-6)
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+        graph = getattr(routing_service, "graph", None)
+
+        if graph is None:
+            path = self._safe_path(origin, destination, routing_service, eff_speed, is_quad=is_quad_mounted)
+            return self.estimate_path_kj(
+                path,
+                routing_service,
+                eff_speed,
+                total_load_kg,
+                is_quad_mounted=is_quad_mounted,
+                weather=active_weather,
+            )
+
+        weather_sig = (
+            (
+                round(float(active_weather.rain_mm_h), 3),
+                round(float(active_weather.snow_cm), 3),
+                round(float(active_weather.wind_kmh), 3),
+                round(float(active_weather.visibility_m), 1),
+            )
+            if active_weather is not None
+            else None
+        )
+        cache_key = (
+            id(routing_service),
+            getattr(routing_service, "_cache_generation", 0),
+            origin,
+            destination,
+            bool(is_quad_mounted),
+            round(eff_speed, 6),
+            round(float(total_load_kg), 4),
+            weather_sig,
+        )
+
+        cached = self._route_kj_cache.get(cache_key)
+        if cached is not None:
+            self._route_kj_cache.move_to_end(cache_key)
+            return cached
+
+        path = self._safe_path(origin, destination, routing_service, eff_speed, is_quad=is_quad_mounted)
+        val = self.estimate_path_kj(
+            path,
+            routing_service,
+            eff_speed,
+            total_load_kg,
+            is_quad_mounted=is_quad_mounted,
+            weather=active_weather,
+        )
+        self._route_kj_cache[cache_key] = val
+        if len(self._route_kj_cache) > self.MAX_ROUTE_ENERGY_CACHE_SIZE:
+            self._route_kj_cache.popitem(last=False)
+        return val
+
     def estimate_return_to_base_kj(
         self,
         current_node: NodeId,
@@ -182,22 +258,19 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
     ) -> float:
         """Szacuje koszt energetyczny [kJ] powrotu z bieżącego węzła (i przez ew. `parked_quad_node`) do bazy."""
         if parked_quad_node is not None and not is_currently_mounted:
-            path_to_quad = self._safe_path(
-                current_node, parked_quad_node, routing_service, foot_speed_factor, is_quad=False
-            )
-            e_foot = self.estimate_path_kj(
-                path_to_quad, routing_service, foot_speed_factor, total_load_kg, is_quad_mounted=False, weather=weather
+            e_foot = self._estimate_cached_route_kj(
+                current_node,
+                parked_quad_node,
+                routing_service,
+                foot_speed_factor,
+                total_load_kg,
+                is_quad_mounted=False,
+                weather=weather,
             )
             quad_home_ok = routing_service.is_quad_accessible(parked_quad_node, home_base_node)
-            path_home = self._safe_path(
+            e_home = self._estimate_cached_route_kj(
                 parked_quad_node,
                 home_base_node,
-                routing_service,
-                quad_speed_factor if quad_home_ok else foot_speed_factor,
-                is_quad=quad_home_ok,
-            )
-            e_home = self.estimate_path_kj(
-                path_home,
                 routing_service,
                 quad_speed_factor if quad_home_ok else foot_speed_factor,
                 total_load_kg,
@@ -208,9 +281,14 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
 
         use_quad = bool(is_currently_mounted and routing_service.is_quad_accessible(current_node, home_base_node))
         eff_speed = quad_speed_factor if use_quad else foot_speed_factor
-        path = self._safe_path(current_node, home_base_node, routing_service, eff_speed, is_quad=use_quad)
-        return self.estimate_path_kj(
-            path, routing_service, eff_speed, total_load_kg, is_quad_mounted=use_quad, weather=weather
+        return self._estimate_cached_route_kj(
+            current_node,
+            home_base_node,
+            routing_service,
+            eff_speed,
+            total_load_kg,
+            is_quad_mounted=use_quad,
+            weather=weather,
         )
 
     def estimate_full_mission_kj(
@@ -259,11 +337,9 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                     e_outbound = e_quad_leg
                 else:
                     park_and_hike_dismount = plan.dismount_node
-                    foot_leg_path = self._safe_path(
-                        plan.dismount_node, target_node, routing_service, foot_speed_factor, is_quad=False
-                    )
-                    e_foot_leg = self.estimate_path_kj(
-                        foot_leg_path,
+                    e_foot_leg = self._estimate_cached_route_kj(
+                        plan.dismount_node,
+                        target_node,
                         routing_service,
                         foot_speed_factor,
                         outbound_load_kg,
@@ -272,11 +348,9 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                     )
                     e_outbound = e_quad_leg + e_foot_leg
             else:
-                outbound_path = self._safe_path(
-                    start_node, target_node, routing_service, foot_speed_factor, is_quad=False
-                )
-                e_outbound = self.estimate_path_kj(
-                    outbound_path,
+                e_outbound = self._estimate_cached_route_kj(
+                    start_node,
+                    target_node,
                     routing_service,
                     foot_speed_factor,
                     outbound_load_kg,
@@ -284,11 +358,9 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                     weather=active_weather,
                 )
         else:
-            outbound_path = self._safe_path(
-                start_node, target_node, routing_service, foot_speed_factor, is_quad=False
-            )
-            e_outbound = self.estimate_path_kj(
-                outbound_path,
+            e_outbound = self._estimate_cached_route_kj(
+                start_node,
+                target_node,
                 routing_service,
                 foot_speed_factor,
                 outbound_load_kg,
@@ -314,9 +386,14 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                 else (foot_speed_factor * default_evac_ratio)
             )
             evac_load = evacuation_load_kg if evacuation_load_kg is not None else outbound_load_kg
-            evac_path = self._safe_path(target_node, handoff_base_node, routing_service, evac_speed, is_quad=False)
-            e_evac = self.estimate_path_kj(
-                evac_path, routing_service, evac_speed, evac_load, is_quad_mounted=False, weather=active_weather
+            e_evac = self._estimate_cached_route_kj(
+                target_node,
+                handoff_base_node,
+                routing_service,
+                evac_speed,
+                evac_load,
+                is_quad_mounted=False,
+                weather=active_weather,
             )
             return_origin = handoff_base_node
 

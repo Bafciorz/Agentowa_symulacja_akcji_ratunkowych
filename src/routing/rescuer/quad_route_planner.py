@@ -93,18 +93,26 @@ class QuadRoutePlanner(AbstractQuadRoutePlanner):
         # Cache (graph_id, edge_count) -> (list_of_quad_nodes, cKDTree)
         self._quad_tree_cache: Dict[Tuple[int, int], Tuple[List[NodeId], Optional[cKDTree]]] = {}
 
-    def _get_quad_nodes_index(self, graph: nx.DiGraph) -> Tuple[List[NodeId], Optional[cKDTree]]:
-        """Buduje i cache'uje indeks przestrzenny `cKDTree` węzłów leżących na krawędziach `quad_accessible == True`."""
+    def _get_quad_nodes_index(
+        self,
+        graph: nx.DiGraph,
+        routing_service: Optional[AbstractRoutingService] = None,
+    ) -> Tuple[List[NodeId], Optional[cKDTree]]:
+        """Buduje i cache'uje indeks przestrzenny `cKDTree` węzłów z flagą `quad_accessible == True`."""
         cache_key = (id(graph), graph.number_of_edges())
         cached = self._quad_tree_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        quad_nodes_set = set()
-        for u, v, ed in graph.edges(data=True):
-            if bool(ed.get("quad_accessible", ed.get("on_path", False))):
-                quad_nodes_set.add(u)
-                quad_nodes_set.add(v)
+        service_quad_nodes = getattr(routing_service, "quad_accessible_nodes", None)
+        if service_quad_nodes is not None:
+            quad_nodes_set = set(service_quad_nodes)
+        elif graph.number_of_nodes() > 0 and all("quad_accessible" in nd for _, nd in graph.nodes(data=True)):
+            quad_nodes_set = {nid for nid, nd in graph.nodes(data=True) if bool(nd.get("quad_accessible"))}
+        else:
+            out_q = {u for u, _, ed in graph.edges(data=True) if bool(ed.get("quad_accessible", ed.get("on_path", False)))}
+            in_q = {v for _, v, ed in graph.edges(data=True) if bool(ed.get("quad_accessible", ed.get("on_path", False)))}
+            quad_nodes_set = out_q & in_q
 
         nodes_with_xy: List[NodeId] = []
         coords: List[Tuple[float, float]] = []
@@ -145,16 +153,24 @@ class QuadRoutePlanner(AbstractQuadRoutePlanner):
         if graph is None or origin not in graph or destination not in graph:
             return None
 
-        # Sprawdź czy z węzła startowego w ogóle wychodzi choć jedna krawędź quad_accessible
-        has_quad_exit = any(
-            bool(ed.get("quad_accessible", ed.get("on_path", False)))
-            for _, _, ed in graph.out_edges(origin, data=True)
-        )
-        if not has_quad_exit:
-            return None
+        # Sprawdź w O(1) po fladze węzła / zbiorze węzłów quadowych, czy z origin w ogóle da się wyjechać quadem
+        service_quad_nodes = getattr(routing_service, "quad_accessible_nodes", None)
+        if service_quad_nodes is not None:
+            if origin not in service_quad_nodes:
+                return None
+        elif "quad_accessible" in graph.nodes[origin]:
+            if not bool(graph.nodes[origin]["quad_accessible"]):
+                return None
+        else:
+            has_quad_exit = any(
+                bool(ed.get("quad_accessible", ed.get("on_path", False)))
+                for _, _, ed in graph.out_edges(origin, data=True)
+            )
+            if not has_quad_exit:
+                return None
 
         dest_xy = get_node_xy(graph, destination)
-        quad_nodes, tree = self._get_quad_nodes_index(graph)
+        quad_nodes, tree = self._get_quad_nodes_index(graph, routing_service=routing_service)
         if not quad_nodes:
             return None
 

@@ -299,6 +299,7 @@ class Dispatcher:
         candidate_units: Sequence[List[Rescuer]],
         incident: Incident,
         min_size: int = 1,
+        precomputed_etas: Optional[Sequence[float]] = None,
     ) -> Tuple[Optional[float], Optional[List[Rescuer]]]:
         """
         Wyznacza najszybszy zespół stojący w macierzystej bazie (`IDLE`), który posiada rozmiar `>= min_size`
@@ -315,7 +316,7 @@ class Dispatcher:
         best_eta: Optional[float] = None
         best_unit: Optional[List[Rescuer]] = None
 
-        for unit in candidate_units:
+        for idx, unit in enumerate(candidate_units):
             if len(unit) < min_size or not self._is_unit_at_home_base(unit):
                 continue
             if still_needed and equipment_policy is not None:
@@ -323,7 +324,11 @@ class Dispatcher:
                 if not still_needed.issubset(accessible):
                     continue
 
-            eta = self._estimate_cluster_eta(unit, incident.target_node)
+            eta = (
+                float(precomputed_etas[idx])
+                if (precomputed_etas is not None and idx < len(precomputed_etas))
+                else self._estimate_cluster_eta(unit, incident.target_node)
+            )
             if best_eta is None or eta < best_eta:
                 best_eta = eta
                 best_unit = list(unit)
@@ -471,12 +476,16 @@ class Dispatcher:
 
             # A. Szukamy jednej lokalizacji mogącej wystawić pełny wymagany zespół (effective_needed)
             full_candidates: List[Tuple[float, List[Rescuer]]] = []
-            for cluster, _ in full_clusters:
+            for cluster, verdict in full_clusters:
                 if len(cluster) >= effective_needed and effective_needed >= min_unit:
                     take = self._select_safe_take_count(cluster, desired=effective_needed, min_unit=min_unit)
-                    ordered = sorted(cluster, key=lambda r: self._estimate_rescuer_eta(r, incident.target_node))
-                    chosen = ordered[:take]
-                    full_candidates.append((self._estimate_cluster_eta(chosen, incident.target_node), chosen))
+                    chosen = cluster[:take]
+                    cand_eta = (
+                        verdict.estimated_eta_min
+                        if take == len(cluster)
+                        else self._estimate_cluster_eta(chosen, incident.target_node)
+                    )
+                    full_candidates.append((cand_eta, chosen))
 
             if full_candidates:
                 full_candidates.sort(key=lambda item: item[0])
@@ -490,7 +499,7 @@ class Dispatcher:
 
             # B. Szukamy bezpiecznych podgrup o rozmiarze >= min_unit z pojedynczych baz (np. 2+2 dla noszy 4-os.)
             sub_candidates: List[Tuple[float, List[Rescuer]]] = []
-            for cluster, _ in full_clusters:
+            for cluster, verdict in full_clusters:
                 c = len(cluster)
                 if c < min_unit:
                     continue
@@ -507,9 +516,13 @@ class Dispatcher:
                 if take < min_unit:
                     continue
 
-                ordered = sorted(cluster, key=lambda r: self._estimate_rescuer_eta(r, incident.target_node))
-                chosen = ordered[:take]
-                sub_candidates.append((self._estimate_cluster_eta(chosen, incident.target_node), chosen))
+                chosen = cluster[:take]
+                cand_eta = (
+                    verdict.estimated_eta_min
+                    if take == len(cluster)
+                    else self._estimate_cluster_eta(chosen, incident.target_node)
+                )
+                sub_candidates.append((cand_eta, chosen))
 
             if sub_candidates:
                 sub_candidates.sort(key=lambda item: item[0])
@@ -831,6 +844,18 @@ class Dispatcher:
             return False
 
         # Tryb grupowy: kompletujemy pełne grupy ze wszystkich dostępnych teraz ratowników
+        base_available = [
+            r
+            for r in self.rescuers
+            if (
+                r is rescuer
+                or (r.state in (RescuerState.IDLE, RescuerState.RETURNING) and r.current_incident is None)
+            )
+            and r.current_incident is None
+        ]
+        if not self._has_dispatchable_group_unit(base_available):
+            return False
+
         for incident in list(self.pending_incidents):
             needed = incident.required_rescuers - len(incident.assigned_rescuers)
             if needed <= 0:
@@ -838,14 +863,9 @@ class Dispatcher:
                     self.pending_incidents.remove(incident)
                 continue
 
-            available = [
-                r for r in self.rescuers
-                if (
-                    r is rescuer
-                    or (r.state in (RescuerState.IDLE, RescuerState.RETURNING) and r.current_incident is None)
-                )
-                and r.agent_id not in incident.assigned_rescuers
-            ]
+            available = [r for r in base_available if r.agent_id not in incident.assigned_rescuers]
+            if not self._has_dispatchable_group_unit(available):
+                continue
 
             dispatched = self._dispatch_available_to_incident(available, incident, needed)
             if dispatched > 0:
@@ -853,8 +873,67 @@ class Dispatcher:
                     self.pending_incidents.remove(incident)
                 if rescuer.current_incident is not None:
                     return True
+                base_available = [
+                    r
+                    for r in self.rescuers
+                    if r.state in (RescuerState.IDLE, RescuerState.RETURNING)
+                    and r.current_incident is None
+                ]
+                if not self._has_dispatchable_group_unit(base_available):
+                    break
 
         return rescuer.current_incident is not None
+
+    def _has_dispatchable_group_unit(self, available: Sequence[Rescuer]) -> bool:
+        """
+        Szybki filtr O(|R|) sprawdzający przed pętlą po `pending_incidents`, czy wśród wolnych
+        ratowników istnieje choć jeden klaster mogący wystawić minimalny patrol (`>= min_unit`)
+        posiadający niezerową rezerwę powyżej progu bezpieczeństwa `min_mission_reserve_ratio`.
+        """
+        if not available:
+            return False
+        if not self.patrol_policy.is_group_mode or self.patrol_policy.allow_solo_departure:
+            return True
+
+        min_unit = self.patrol_policy.min_patrol_size
+        if len(available) < min_unit:
+            return False
+
+        enforce_energy = bool(
+            getattr(getattr(self.eligibility_evaluator, "config", None), "enforce_energy_threshold", False)
+        )
+        now_min = float(self.env.now)
+        clusters_map: Dict[Tuple[Any, ...], List[Rescuer]] = defaultdict(list)
+        for r in available:
+            clusters_map[self._location_key(r)].append(r)
+
+        for cluster in clusters_map.values():
+            if len(cluster) < min_unit:
+                continue
+            if not enforce_energy:
+                return True
+
+            if self._is_unit_at_home_base(cluster):
+                viable_count = 0
+                for r in cluster:
+                    tr = getattr(r, "energy_tracker", None)
+                    if tr is None:
+                        viable_count += 1
+                    elif tr.energy_ratio(now_min) >= tr.physiology.fatigue_threshold_ratio:
+                        viable_count += 1
+                    elif tr.can_afford_kj(now_min, 0.0):
+                        viable_count += 1
+                if viable_count >= min_unit:
+                    return True
+            else:
+                if all(
+                    getattr(r, "energy_tracker", None) is None
+                    or r.energy_tracker.can_afford_kj(now_min, 0.0)
+                    for r in cluster
+                ):
+                    return True
+
+        return False
 
     # ------------------------------------------------------------------
     # Metody walidacji energii, sprzętu, baz aktywnych i rotacji zmian (Fazy 3–5)
@@ -896,6 +975,8 @@ class Dispatcher:
 
         ordered_clusters: List[List[Rescuer]] = []
         for cluster in clusters_map.values():
+            if not self.patrol_policy.allow_solo_departure and len(cluster) < min_unit:
+                continue
             # W bazie macierzystej jeden zmęczony ratownik (< 30% glikogenu) nie może „zatruwać”
             # wypoczętej części załogi — odfiltrowujemy regenerujących się, jeśli zostają wypoczęci ratownicy.
             if self._is_unit_at_home_base(cluster):
@@ -907,11 +988,30 @@ class Dispatcher:
                 ]
                 if len(rested) >= min_unit:
                     cluster = rested
+
+            rescuer_eta_cache: Dict[Tuple[Any, ...], float] = {}
+
+            def _cached_rescuer_eta(r: Rescuer) -> float:
+                sig = (
+                    r.current_node,
+                    r._mid_edge,
+                    r.state,
+                    r.is_volunteer,
+                    round(float(r.effective_speed_factor), 6),
+                    r.is_using_quad,
+                    id(r.base),
+                )
+                val = rescuer_eta_cache.get(sig)
+                if val is None:
+                    val = self._estimate_rescuer_eta(r, incident.target_node)
+                    rescuer_eta_cache[sig] = val
+                return val
+
             ordered_clusters.append(
                 sorted(
                     cluster,
                     key=lambda r: (
-                        self._estimate_rescuer_eta(r, incident.target_node),
+                        _cached_rescuer_eta(r),
                         -(
                             r.energy_tracker.energy_ratio(now_min)
                             if getattr(r, "energy_tracker", None) is not None
@@ -921,13 +1021,23 @@ class Dispatcher:
                 )
             )
 
+        if not ordered_clusters:
+            return []
+
+        cluster_etas: List[float] = [
+            self._estimate_cluster_eta(cluster, incident.target_node)
+            for cluster in ordered_clusters
+        ]
+
         best_base_eta, _ = self._find_best_equipped_base_unit(
-            ordered_clusters, incident, min_size=min_unit
+            ordered_clusters,
+            incident,
+            min_size=min_unit,
+            precomputed_etas=cluster_etas,
         )
 
         evaluated: List[Tuple[List[Rescuer], EligibilityVerdict]] = []
-        for cluster in ordered_clusters:
-            unit_eta = self._estimate_cluster_eta(cluster, incident.target_node)
+        for cluster, unit_eta in zip(ordered_clusters, cluster_etas):
             verdict = self.eligibility_evaluator.evaluate_candidate_unit(
                 unit=cluster,
                 unit_eta_min=unit_eta,

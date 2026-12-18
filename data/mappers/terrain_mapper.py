@@ -1280,6 +1280,11 @@ class TerrainGraphMapper:
         """
         on_path_nodes = [nid for nid, nd in G.nodes(data=True) if nd.get("on_path")]
         if not on_path_nodes:
+            out_q = {u_id for u_id, _, ed in G.edges(data=True) if ed.get("quad_accessible")}
+            in_q = {v_id for _, v_id, ed in G.edges(data=True) if ed.get("quad_accessible")}
+            valid_local = out_q & in_q
+            for nid, ndata in G.nodes(data=True):
+                ndata["quad_accessible"] = nid in valid_local
             return 0
 
         on_path_set = set(on_path_nodes)
@@ -1343,6 +1348,9 @@ class TerrainGraphMapper:
             if edata.get("quad_accessible") and (u_id not in valid_quad_nodes or v_id not in valid_quad_nodes):
                 edata["quad_accessible"] = False
                 pruned_edges += 1
+
+        for nid, ndata in G.nodes(data=True):
+            ndata["quad_accessible"] = nid in valid_quad_nodes
 
         G.graph["quad_single_component"] = True
         if pruned_edges > 0:
@@ -1845,6 +1853,15 @@ class TerrainGraphMapper:
                     is_stream=data["is_stream"],
                     forest_density=data["forest_density"],
                 )
+
+        out_quad_nodes = {u for u, _, d in G.edges(data=True) if d.get("quad_accessible")}
+        in_quad_nodes = {v for _, v, d in G.edges(data=True) if d.get("quad_accessible")}
+        valid_quad_nodes = out_quad_nodes & in_quad_nodes
+        for node_id, ndata in G.nodes(data=True):
+            if "quad_accessible" in ndata:
+                ndata["quad_accessible"] = _parse_bool(ndata["quad_accessible"], False)
+            else:
+                ndata["quad_accessible"] = node_id in valid_quad_nodes
 
         if "step_meters" in G.graph:
             try:

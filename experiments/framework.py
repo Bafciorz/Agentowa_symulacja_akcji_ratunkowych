@@ -14,6 +14,7 @@ Kluczowe punkty rozszerzalności (Wzorzec Strategii / Dependency Injection):
 from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import networkx as nx
@@ -619,6 +620,19 @@ def recompute_fitness_from_raw(
 # 4. SILNIK MONTE CARLO (COMMON RANDOM NUMBERS)
 # ==============================================================================
 
+def _format_duration_short(seconds: float) -> str:
+    """Formatuje czas w sekundach do zwięzłego zapisu (np. '14.2s', '04m 18s', '1h 12m 05s')."""
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return f"{secs:4.1f}s"
+    total_int = int(round(secs))
+    hours, rem = divmod(total_int, 3600)
+    mins, s = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {mins:02d}m {s:02d}s"
+    return f"{mins:02d}m {s:02d}s"
+
+
 class MonteCarloRunner:
     """
     Generyczny silnik kampanii eksperymentalnych Monte Carlo (CRN).
@@ -634,6 +648,7 @@ class MonteCarloRunner:
         fitness_fn: Optional[FitnessFunction] = None,
         metrics: Optional[Sequence[MetricSpec]] = None,
         verbose: bool = False,
+        show_progress: bool = True,
     ):
         self.config = config
         self.routing_service = routing_service
@@ -643,6 +658,7 @@ class MonteCarloRunner:
             list(metrics) if metrics is not None else build_default_metrics(self.fitness_fn)
         )
         self.verbose = bool(verbose)
+        self.show_progress = bool(show_progress)
 
     def run_scenario(
         self,
@@ -662,13 +678,26 @@ class MonteCarloRunner:
         if not scenario.variants:
             raise ValueError(f"Scenariusz '{scenario.scenario_id}' nie zawiera żadnych wariantów.")
 
+        t_scenario_start = time.perf_counter()
         resolved_num_incidents = (
             int(num_incidents) if num_incidents is not None else self.config.simulation.default_num_incidents
         )
         resolved_base_seed = int(base_seed) if base_seed is not None else self.config.simulation.default_seed
         seeds = [resolved_base_seed + i for i in range(replications)]
+        total_variants = len(scenario.variants)
+        total_sims = total_variants * replications
+        graph_mode = "terrain_dem_pkl" if self.graph is not None else "gorce_trails_12_nodes"
+
+        if self.show_progress:
+            print(
+                f"\n[START] {scenario.title} "
+                f"({total_variants} warianty x {replications} replikacji = {total_sims} symulacji, "
+                f"{resolved_num_incidents} wypadków/rep, tryb={graph_mode})",
+                flush=True,
+            )
 
         # 1. Generowanie wspólnych zbiorów wypadków (CRN) dla wszystkich wariantów
+        t_crn_start = time.perf_counter()
         datasets: List[BenchmarkDataset] = [
             BenchmarkDataset.generate(
                 num_incidents=resolved_num_incidents,
@@ -680,14 +709,32 @@ class MonteCarloRunner:
             )
             for seed in seeds
         ]
+        if self.show_progress:
+            seed_span = f"{seeds[0]}..{seeds[-1]}" if len(seeds) > 1 else str(seeds[0])
+            print(
+                f"  [CRN] Wygenerowano {replications} wspólnych zbiorów wypadków "
+                f"(seed={seed_span}) w {time.perf_counter() - t_crn_start:.2f}s.",
+                flush=True,
+            )
 
         # 2. Ewaluacja każdego wariantu na tych samych zbiorach
         variant_summaries: List[VariantSummary] = []
+        sims_completed = 0
+        t_sims_start = time.perf_counter()
+
         for v_idx, variant in enumerate(scenario.variants):
             raw_rows: List[Dict[str, float]] = []
             series_by_key: Dict[str, List[float]] = {m.key: [] for m in self.metrics}
+            t_var_start = time.perf_counter()
+
+            if self.show_progress:
+                print(
+                    f"  -> [Wariant {v_idx + 1}/{total_variants}] {variant.name}",
+                    flush=True,
+                )
 
             for rep_idx, (seed, dataset) in enumerate(zip(seeds, datasets)):
+                t_rep_start = time.perf_counter()
                 alloc_rng = np.random.default_rng(seed * 1009 + v_idx * 37 + rep_idx)
                 bases = variant.allocation_provider(rep_idx, alloc_rng)
 
@@ -710,6 +757,40 @@ class MonteCarloRunner:
                     series_by_key[spec.key].append(val)
                 raw_rows.append(row)
 
+                sims_completed += 1
+                if self.show_progress:
+                    dt_rep = time.perf_counter() - t_rep_start
+                    elapsed_sims = time.perf_counter() - t_sims_start
+                    avg_sim = elapsed_sims / max(sims_completed, 1)
+                    eta_sec = avg_sim * max(0, total_sims - sims_completed)
+                    pct = 100.0 * sims_completed / max(total_sims, 1)
+
+                    j_now = row.get("fitness_J", float(self.fitness_fn(sim_res, self.config)))
+                    j_series = series_by_key.get("fitness_J")
+                    j_running = float(np.mean(j_series)) if j_series else j_now
+                    unres_pct = 100.0 * float(sim_res.unresolved_count) / max(int(sim_res.total_incidents), 1)
+
+                    print(
+                        f"     [{sims_completed:3d}/{total_sims:3d} | {pct:5.1f}%] "
+                        f"rep {rep_idx + 1:2d}/{replications} (seed={seed}) | "
+                        f"J={j_now:8.2f} (śr. {j_running:8.2f}) | "
+                        f"Mean={sim_res.mean_response_time:6.1f}m | Unres={unres_pct:5.1f}% | "
+                        f"czas={dt_rep:5.2f}s | ETA={_format_duration_short(eta_sec)}",
+                        flush=True,
+                    )
+
+            if self.show_progress:
+                j_var_mean = (
+                    float(np.mean(series_by_key["fitness_J"]))
+                    if "fitness_J" in series_by_key and series_by_key["fitness_J"]
+                    else 0.0
+                )
+                print(
+                    f"     [Koniec wariantu {v_idx + 1}/{total_variants}] {variant.name} — "
+                    f"śr. J={j_var_mean:.2f}, czas wariantu={_format_duration_short(time.perf_counter() - t_var_start)}",
+                    flush=True,
+                )
+
             aggregated = {
                 spec.key: compute_metric_stats(series_by_key[spec.key])
                 for spec in self.metrics
@@ -721,6 +802,12 @@ class MonteCarloRunner:
                     metrics=aggregated,
                     raw_replications=raw_rows,
                 )
+            )
+
+        if self.show_progress:
+            print(
+                f"[GOTOWE] {scenario.title} ukończono w {_format_duration_short(time.perf_counter() - t_scenario_start)}.",
+                flush=True,
             )
 
         return ExperimentResult(
@@ -735,7 +822,7 @@ class MonteCarloRunner:
             plot_filename=scenario.plot_filename,
             plot_metrics=scenario.plot_metrics,
             metadata={
-                "graph_mode": "terrain_dem_pkl" if self.graph is not None else "gorce_trails_12_nodes",
+                "graph_mode": graph_mode,
                 "base_seed": resolved_base_seed,
             },
         )

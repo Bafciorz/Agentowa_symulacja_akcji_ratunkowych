@@ -218,6 +218,12 @@ def build_gorce_trails_graph() -> nx.DiGraph:
             distance_3d=dist_3d_b
         )
 
+    out_q = {u for u, _, ed in G.edges(data=True) if ed.get("quad_accessible")}
+    in_q = {v for _, v, ed in G.edges(data=True) if ed.get("quad_accessible")}
+    valid_q = out_q & in_q
+    for nid, ndata in G.nodes(data=True):
+        ndata["quad_accessible"] = nid in valid_q
+
     return G
 
 
