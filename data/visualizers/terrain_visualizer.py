@@ -46,15 +46,11 @@ def get_graph_step_meters(graph: nx.DiGraph) -> float:
     return 100.0
 
 
-def export_3d_interactive_html(
-    graph: nx.DiGraph,
-    output_html_path: str,
-    title: str = "Model Rzeźby Terenu 3D"
-):
+def build_terrain_3d_payload(graph: nx.DiGraph) -> dict:
     """
-    Eksportuje dwuwarstwowy graf terenu i szlaków do samodzielnego pliku HTML z grafiką 3D WebGL (Three.js).
-    Trianguluje powierzchnię na węzłach siatki terenu, a węzły i krawędzie szlaków renderuje
-    na ich dokładnych oryginalnych współrzędnych w kolorze czerwonym wraz z opcjonalną warstwą łączników.
+    Buduje znormalizowany ładunek geometrii 3D dla sceny Three.js z dwuwarstwowego grafu terenu
+    (trójkąty Delaunaya siatki DEM, szlaki, rzeki, potoki, łączniki, krawędzie quad_accessible)
+    wraz z parametrami transformacji `transform` pozwalającymi rzutować węzły z `*.replay.json`.
     """
     nodes = list(graph.nodes(data=True))
     if not nodes:
@@ -282,6 +278,14 @@ def export_3d_interactive_html(
         "stream_edge_vertices": stream_edge_vertices,
         "connector_edge_vertices": connector_edge_vertices,
         "quad_edge_vertices": quad_edge_vertices,
+        "transform": {
+            "cx": round(float(cx), 4),
+            "cy": round(float(cy), 4),
+            "cz_min": round(float(cz_min), 4),
+            "cz_max": round(float(cz_max), 4),
+            "scale": round(float(scale), 4),
+            "y_exaggeration": 2.2,
+        },
         "stats": {
             "node_count": len(nodes),
             "terrain_nodes_count": len(terrain_nodes),
@@ -298,6 +302,28 @@ def export_3d_interactive_html(
             "max_z": round(float(cz_max), 1),
         }
     }
+    return data_payload
+
+
+def export_3d_interactive_html(
+    graph: nx.DiGraph,
+    output_html_path: str,
+    title: str = "Model Rzeźby Terenu 3D"
+):
+    """
+    Eksportuje dwuwarstwowy graf terenu i szlaków do samodzielnego pliku HTML z grafiką 3D WebGL (Three.js).
+    Trianguluje powierzchnię na węzłach siatki terenu, a węzły i krawędzie szlaków renderuje
+    na ich dokładnych oryginalnych współrzędnych w kolorze czerwonym wraz z opcjonalną warstwą łączników.
+    """
+    data_payload = build_terrain_3d_payload(graph)
+    stats = data_payload["stats"]
+    trail_nodes_count = stats["trail_nodes_count"]
+    trail_edges_count = stats["trail_edges_count"]
+    water_nodes_count = stats["water_nodes_count"]
+    river_edges_count = stats["river_edges_count"]
+    stream_edges_count = stats["stream_edges_count"]
+    connector_edges_count = stats["connector_edges_count"]
+    quad_edges_count = stats["quad_edges_count"]
 
     html_content = f"""<!DOCTYPE html>
 <html lang="pl">

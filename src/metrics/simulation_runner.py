@@ -33,6 +33,7 @@ from src.routing.gorce_trails_network import GorceTrailRoutingService, GORCE_TRA
 from src.routing.weather_conditions import WeatherConditions
 from src.sar.coordination.lost_person_spec import ISRIDLostPersonProfileSampler, LostPersonSpec
 from src.sar.search_manager import SearchManager
+from src.visualization.recorder import AbstractSimulationRecorder
 
 
 # ==============================================================================
@@ -400,6 +401,7 @@ def _spawn_rescuers_for_rescue_base(
     volunteer_speed_factor: float = 1.05,
     verbose: bool = False,
     search_manager: Optional[SearchManager] = None,
+    recorder: Optional[AbstractSimulationRecorder] = None,
 ) -> tuple[int, float]:
     """
     Przypina obiekt RescueBase do aktualnego grafu (jeśli node_id brakuje lub pochodzi z innego grafu),
@@ -437,6 +439,7 @@ def _spawn_rescuers_for_rescue_base(
                 quad_speed_factor=quad_speed_factor,
                 verbose=verbose,
                 search_manager=search_manager,
+                recorder=recorder,
             )
         )
         rescuer_counter += 1
@@ -454,6 +457,7 @@ def _spawn_rescuers_for_rescue_base(
                 quad_speed_factor=quad_speed_factor,
                 verbose=verbose,
                 search_manager=search_manager,
+                recorder=recorder,
             )
         )
         rescuer_counter += 1
@@ -498,6 +502,9 @@ def run_simulation_evaluation(
     volunteer_speed_factor: Optional[float] = None,
     tail_buffer_min: Optional[float] = None,
     verbose: bool = False,
+    recorder: Optional[AbstractSimulationRecorder] = None,
+    scenario_name: Optional[str] = None,
+    candidate_bases: Optional[Sequence[RescueBase]] = None,
 ) -> SimulationResults:
     """
     Uruchamia pełną symulację DES dla zadanej dyslokacji baz/ratowników i zbioru wypadków.
@@ -599,6 +606,7 @@ def run_simulation_evaluation(
                 volunteer_speed_factor=resolved_volunteer_speed,
                 verbose=verbose,
                 search_manager=shared_search_manager,
+                recorder=recorder,
             )
             total_fixed_cost += base_cost
     else:
@@ -617,6 +625,7 @@ def run_simulation_evaluation(
                     volunteer_speed_factor=resolved_volunteer_speed,
                     verbose=verbose,
                     search_manager=shared_search_manager,
+                    recorder=recorder,
                 )
                 total_fixed_cost += base_cost
                 continue
@@ -638,6 +647,7 @@ def run_simulation_evaluation(
                     is_volunteer=False,
                     verbose=verbose,
                     search_manager=shared_search_manager,
+                    recorder=recorder,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -653,6 +663,7 @@ def run_simulation_evaluation(
                     is_volunteer=True,
                     verbose=verbose,
                     search_manager=shared_search_manager,
+                    recorder=recorder,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -670,6 +681,7 @@ def run_simulation_evaluation(
                     is_volunteer=False,
                     verbose=verbose,
                     search_manager=shared_search_manager,
+                    recorder=recorder,
                 )
                 rescuers.append(r)
                 rescuer_counter += 1
@@ -682,7 +694,24 @@ def run_simulation_evaluation(
         min_group_size=min_group_size,
         verbose=verbose,
         eligibility_evaluator=eligibility_evaluator,
+        recorder=recorder,
     )
+
+    if recorder is not None and hasattr(recorder, "bind_graph"):
+        recorder.bind_graph(getattr(routing, "graph", None))
+    if recorder is not None and hasattr(recorder, "configure_scenario"):
+        ds_seed = benchmark_incidents.seed if isinstance(benchmark_incidents, BenchmarkDataset) else None
+        s_hour = config.arrival_process.start_hour if config is not None else 8.0
+        recorder.configure_scenario(
+            scenario_name=scenario_name,
+            seed=ds_seed,
+            start_hour=s_hour,
+            weather_profile=weather_profile or (config.default_weather_profile if config is not None else "default"),
+            patrol_profile=patrol_profile or (config.default_patrol_profile if config is not None else "solo_legacy"),
+            weather=resolved_weather,
+            active_bases=dispatcher.get_operating_bases(),
+            candidate_bases=candidate_bases,
+        )
 
     # 4. Proces wprowadzający zdarzenia na osi czasu DES
     def incident_scheduler():
@@ -758,7 +787,7 @@ def run_simulation_evaluation(
         for inc in evacuated_incidents
     ]
 
-    return SimulationResults(
+    results = SimulationResults(
         allocation=normalized_allocation,
         total_incidents=len(incidents),
         resolved_count=resolved_count,
@@ -777,3 +806,6 @@ def run_simulation_evaluation(
         evacuated_count=len(evacuated_incidents),
         mean_evacuation_time=round(float(np.mean(evac_times)), 2) if evac_times else 0.0,
     )
+    if recorder is not None and hasattr(recorder, "finalize"):
+        recorder.finalize(sim_until_min=sim_until, incidents=incidents, results=results)
+    return results

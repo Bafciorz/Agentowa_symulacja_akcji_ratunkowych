@@ -48,6 +48,7 @@ from src.sar.tactics.profile_selector import AbstractTacticSelector, ProfileTact
 if TYPE_CHECKING:
     from src.core.base import RescueBase
     from src.core.patrol import PatrolGroup
+    from src.visualization.recorder import AbstractSimulationRecorder
 
 DEFAULT_VOLUNTEER_MOBILIZATION_MIN: float = 5.0
 
@@ -84,6 +85,7 @@ class Rescuer:
         quad_route_planner: Optional[QuadRoutePlanner] = None,
         search_manager: Optional[SearchManager] = None,
         tactic_selector: Optional[AbstractTacticSelector] = None,
+        recorder: Optional["AbstractSimulationRecorder"] = None,
     ):
         if routing_service is None:
             raise ValueError("Wymagane jest przekazanie routing_service do obiektu Rescuer.")
@@ -156,6 +158,9 @@ class Rescuer:
 
         self.dispatcher: Any = None
         self.verbose: bool = bool(verbose)
+        self.recorder: Optional["AbstractSimulationRecorder"] = recorder
+        if self.recorder is not None:
+            self.recorder.register_rescuer(self)
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -392,6 +397,8 @@ class Rescuer:
                 f"[{self.env.now:.1f} min] {self.agent_id}: Pobiera defibrylator AED z magazynu bazy {self.base.name} "
                 f"(pozostało: {self.base.available_aed})."
             )
+        if self.recorder is not None:
+            self.recorder.record_base_inventory(float(self.env.now), self.base)
 
     def _return_base_equipment(self) -> None:
         """
@@ -423,6 +430,9 @@ class Rescuer:
         if self._carrying_aed:
             self.base.return_aed()
             self._carrying_aed = False
+        if self.recorder is not None:
+            self.recorder.record_quad_remounted(float(self.env.now), self)
+            self.recorder.record_base_inventory(float(self.env.now), self.base)
 
     def _safe_reverse_edge_time(
         self,
@@ -579,6 +589,17 @@ class Rescuer:
             rem_frac = max(0.0, 1.0 - frac)
             rem_time = rem_frac * t_uv
             t0 = self.env.now
+            if self.recorder is not None and rem_time > 0.0:
+                self.recorder.record_rescuer_edge_start(
+                    float(self.env.now),
+                    self,
+                    u,
+                    v,
+                    f0=frac,
+                    expected_f1=1.0,
+                    expected_duration=rem_time,
+                    is_quad=quad_flag,
+                )
             try:
                 if rem_time > 0.0:
                     yield self.env.timeout(rem_time)
@@ -589,6 +610,8 @@ class Rescuer:
                     is_quad_mounted=quad_flag, weather=weather, fraction=rem_frac
                 )
                 self.energy_tracker.consume_kj(kj, float(self.env.now))
+                if self.recorder is not None and rem_time > 0.0:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=1.0, interrupted=False)
                 return True
             except simpy.Interrupt as inter:
                 dt = max(0.0, self.env.now - t0)
@@ -604,12 +627,25 @@ class Rescuer:
                     self._mid_edge = None
                 else:
                     self._mid_edge = (u, v, new_frac)
+                if self.recorder is not None and rem_time > 0.0:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=new_frac, interrupted=True)
                 self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
         else:
             rem_frac = max(0.0, frac)
             rem_time = rem_frac * t_vu
             t0 = self.env.now
+            if self.recorder is not None and rem_time > 0.0:
+                self.recorder.record_rescuer_edge_start(
+                    float(self.env.now),
+                    self,
+                    u,
+                    v,
+                    f0=frac,
+                    expected_f1=0.0,
+                    expected_duration=rem_time,
+                    is_quad=quad_flag,
+                )
             try:
                 if rem_time > 0.0:
                     yield self.env.timeout(rem_time)
@@ -620,6 +656,8 @@ class Rescuer:
                     is_quad_mounted=quad_flag, weather=weather, fraction=rem_frac
                 )
                 self.energy_tracker.consume_kj(kj, float(self.env.now))
+                if self.recorder is not None and rem_time > 0.0:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=0.0, interrupted=False)
                 return True
             except simpy.Interrupt as inter:
                 dt = max(0.0, self.env.now - t0)
@@ -635,6 +673,8 @@ class Rescuer:
                     self._mid_edge = None
                 else:
                     self._mid_edge = (u, v, new_frac)
+                if self.recorder is not None and rem_time > 0.0:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=new_frac, interrupted=True)
                 self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
 
@@ -657,6 +697,8 @@ class Rescuer:
                 controller = self.active_quad_controller
                 if controller is not None and controller.is_mounted:
                     controller.park_quad(self.current_node)
+                    if self.recorder is not None:
+                        self.recorder.record_quad_parked(float(self.env.now), self, self.current_node)
                 is_quad_leg = False
                 init_speed = self._compute_edge_speed_factor(
                     self.current_node, destination, is_quad_mounted=False
@@ -679,6 +721,17 @@ class Rescuer:
             )
             load_kg = self._current_total_load_kg()
             t0 = self.env.now
+            if self.recorder is not None:
+                self.recorder.record_rescuer_edge_start(
+                    float(self.env.now),
+                    self,
+                    u,
+                    v,
+                    f0=0.0,
+                    expected_f1=1.0,
+                    expected_duration=t_edge,
+                    is_quad=is_quad_leg,
+                )
             try:
                 yield self.env.timeout(t_edge)
                 self.current_node = v
@@ -688,6 +741,8 @@ class Rescuer:
                     is_quad_mounted=is_quad_leg, weather=weather, fraction=1.0
                 )
                 self.energy_tracker.consume_kj(kj, float(self.env.now))
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=1.0, interrupted=False)
             except simpy.Interrupt as inter:
                 dt = max(0.0, self.env.now - t0)
                 frac = min(1.0, max(0.0, dt / t_edge)) if t_edge > 0 else 1.0
@@ -705,6 +760,8 @@ class Rescuer:
                 else:
                     self.current_node = u
                     self._mid_edge = (u, v, frac)
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=frac, interrupted=True)
                 self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Otrzymano rozkaz przerwania marszu! ({inter.cause})")
                 return False
         return True
@@ -733,6 +790,8 @@ class Rescuer:
             and controller.parked_at_node == self.current_node
         ):
             controller.remount_quad(self.current_node)
+            if self.recorder is not None:
+                self.recorder.record_quad_remounted(float(self.env.now), self)
 
         if allow_quad and not self.disable_quads and self.is_using_quad:
             if self.routing_service.is_quad_accessible(self.current_node, destination):
@@ -760,6 +819,8 @@ class Rescuer:
 
             if controller is not None and controller.is_mounted:
                 controller.park_quad(self.current_node)
+                if self.recorder is not None:
+                    self.recorder.record_quad_parked(float(self.env.now), self, self.current_node)
                 self._log(
                     f"[{self.env.now:.1f} min] {self.agent_id}: Park & Hike — pozostawia quad w węźle "
                     f"{self.current_node} i kontynuuje pieszo do {destination}."
@@ -791,6 +852,8 @@ class Rescuer:
                 if mob_delay > 1e-9:
                     self.state = RescuerState.MOBILIZING
                     self._remaining_mobilization = mob_delay
+                    if self.recorder is not None:
+                        self.recorder.record_rescuer_stationary(float(self.env.now), self)
                     if self.is_volunteer:
                         self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Wezwanie ochotnika. Mobilizacja ({mob_delay:.1f} min)...")
                     else:
@@ -819,6 +882,8 @@ class Rescuer:
             while self.current_incident is not None:
                 incident = self.current_incident
                 self.state = RescuerState.EN_ROUTE
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_stationary(float(self.env.now), self)
                 en_route_target = incident.target_node
                 if (
                     str(incident.incident_type).upper() == "SEARCH"
@@ -867,6 +932,8 @@ class Rescuer:
                                 if (self.current_node == self.base_node and self._mid_edge is None)
                                 else RescuerState.RETURNING
                             )
+                            if self.recorder is not None:
+                                self.recorder.record_rescuer_stationary(float(self.env.now), self)
                             if self.patrol_group is not None and len(self.patrol_group.members) > 1:
                                 if any(m.current_incident is incident for m in self.patrol_group.members):
                                     try:
@@ -911,6 +978,8 @@ class Rescuer:
                             if (self.current_node == self.base_node and self._mid_edge is None)
                             else RescuerState.RETURNING
                         )
+                        if self.recorder is not None:
+                            self.recorder.record_rescuer_stationary(float(self.env.now), self)
                         if any(m.current_incident is incident for m in self.patrol_group.members):
                             try:
                                 yield self.env.timeout(0)
@@ -946,6 +1015,8 @@ class Rescuer:
             self.state = RescuerState.IDLE
             if self.energy_tracker is not None:
                 self.energy_tracker.mark_idle_in_base(float(self.env.now))
+            if self.recorder is not None:
+                self.recorder.record_rescuer_stationary(float(self.env.now), self)
             self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Jest w bazie. Status: IDLE (gotowy do kolejnych wezwań).")
             if self.dispatcher and self.dispatcher.notify_rescuer_available(self):
                 continue
@@ -989,6 +1060,10 @@ class Rescuer:
         self.state = RescuerState.ON_SCENE
         incident.register_arrival(self.env, self.agent_id)
         arrived = len(incident._rescuer_arrival_map)
+        if self.recorder is not None:
+            if arrived == 1:
+                self.recorder.record_incident_status(float(self.env.now), incident, "ON_SCENE")
+            self.recorder.record_rescuer_stationary(float(self.env.now), self)
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Dotarł na miejsce wypadku {incident.incident_id} "
             f"[{arrived}/{incident.required_rescuers} ratowników]."
@@ -1078,9 +1153,14 @@ class Rescuer:
             )
             self.energy_tracker.consume_kj(work_kj, float(self.env.now))
 
+        was_already_resolved = bool(incident.is_resolved)
         incident.is_resolved = True
         if incident.resolved_time is None:
             incident.resolved_time = self.env.now
+        if self.recorder is not None:
+            if not was_already_resolved:
+                self.recorder.record_incident_status(float(self.env.now), incident, "RESOLVED")
+            self.recorder.record_rescuer_stationary(float(self.env.now), self)
         self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Zakończył akcję ratunkową {incident.incident_id}!")
         return True
 
@@ -1096,6 +1176,8 @@ class Rescuer:
         self.state = RescuerState.SEARCHING
         if incident.lkp_arrival_time is None:
             incident.lkp_arrival_time = self.env.now
+        if self.recorder is not None:
+            self.recorder.record_rescuer_stationary(float(self.env.now), self)
 
         weather = self._get_weather()
         if incident.search_context is None:
@@ -1128,6 +1210,8 @@ class Rescuer:
             poa_seed_offset=self.search_manager.config.poa_seed_offset,
         )
         incident.lost_person = lost_person
+        if self.recorder is not None:
+            self.recorder.record_wisar_initialized(float(self.env.now), incident, context)
 
         group = self.patrol_group
         group_id = group.group_id if group is not None else self.agent_id
@@ -1171,6 +1255,17 @@ class Rescuer:
                 t_edge = max(0.0, float(step.travel_time_min))
                 load_kg = self._current_total_load_kg()
                 t0 = self.env.now
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_edge_start(
+                        float(self.env.now),
+                        self,
+                        u,
+                        v,
+                        f0=0.0,
+                        expected_f1=1.0,
+                        expected_duration=t_edge,
+                        is_quad=step.is_quad_mounted,
+                    )
                 try:
                     yield self.env.timeout(t_edge)
                     self.current_node = v
@@ -1180,6 +1275,8 @@ class Rescuer:
                         is_quad_mounted=step.is_quad_mounted, weather=weather, fraction=1.0
                     )
                     self.energy_tracker.consume_kj(kj, float(self.env.now))
+                    if self.recorder is not None:
+                        self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=1.0, interrupted=False)
                 except simpy.Interrupt:
                     dt = max(0.0, self.env.now - t0)
                     frac = min(1.0, max(0.0, dt / t_edge)) if t_edge > 0 else 1.0
@@ -1197,6 +1294,8 @@ class Rescuer:
                     else:
                         self.current_node = u
                         self._mid_edge = (u, v, frac)
+                    if self.recorder is not None:
+                        self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=frac, interrupted=True)
                     return False
                 step_index += 1
             return bool(
@@ -1222,7 +1321,7 @@ class Rescuer:
         # Wstępny rzut detekcji już w punkcie LKP
         if rescuee_state is not None:
             total_pod_mult = pod_mult_base * pipeline.pod_modifier
-            _, eff_pod_lkp = self.search_manager.compute_effective_detection_params(
+            radius_lkp, eff_pod_lkp = self.search_manager.compute_effective_detection_params(
                 rescuee_state=rescuee_state,
                 graph=graph,
                 weather=weather,
@@ -1240,6 +1339,18 @@ class Rescuer:
             ):
                 context.mark_found(group_id, self.current_node)
                 incident.register_victim_found(float(self.env.now))
+                if self.recorder is not None:
+                    self.recorder.record_wisar_step(
+                        float(self.env.now),
+                        incident.incident_id,
+                        group_id,
+                        self.current_node,
+                        self.current_node,
+                        pipeline.current_stage.name,
+                        radius_lkp,
+                        eff_pod_lkp,
+                    )
+                    self.recorder.record_wisar_found(float(self.env.now), incident, group_id, self.current_node)
                 if coordinator is not None:
                     coordinator.publish_step(PatrolStep(step_index=step_index, from_node=self.current_node, to_node=None))
                 self._log(
@@ -1248,6 +1359,17 @@ class Rescuer:
                 )
                 return True
             context.record_searched_step(self.current_node, self.current_node, eff_pod_lkp)
+            if self.recorder is not None:
+                self.recorder.record_wisar_step(
+                    float(self.env.now),
+                    incident.incident_id,
+                    group_id,
+                    self.current_node,
+                    self.current_node,
+                    pipeline.current_stage.name,
+                    radius_lkp,
+                    eff_pod_lkp,
+                )
 
         while step_index < max_search_steps and not (
             context.found_event is not None and context.found_event.triggered
@@ -1309,6 +1431,8 @@ class Rescuer:
             )
             if self.is_using_quad and not can_ride_edge and qc is not None:
                 qc.park_quad(self.current_node)
+                if self.recorder is not None:
+                    self.recorder.record_quad_parked(float(self.env.now), self, self.current_node)
 
             # 4. Wyliczenie wspólnego czasu kroku i publikacja dla skrzydłowych
             u = self.current_node
@@ -1330,6 +1454,17 @@ class Rescuer:
             # 5. Wykonanie kroku z pełną ochroną `simpy.Interrupt` i bilansem energii
             load_kg = self._current_total_load_kg()
             t0 = self.env.now
+            if self.recorder is not None:
+                self.recorder.record_rescuer_edge_start(
+                    float(self.env.now),
+                    self,
+                    u,
+                    next_node,
+                    f0=0.0,
+                    expected_f1=1.0,
+                    expected_duration=t_edge,
+                    is_quad=can_ride_edge,
+                )
             try:
                 yield self.env.timeout(t_edge)
                 self.current_node = next_node
@@ -1339,6 +1474,8 @@ class Rescuer:
                     is_quad_mounted=can_ride_edge, weather=weather, fraction=1.0
                 )
                 self.energy_tracker.consume_kj(kj, float(self.env.now))
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=1.0, interrupted=False)
             except simpy.Interrupt as inter:
                 dt = max(0.0, self.env.now - t0)
                 frac = min(1.0, max(0.0, dt / t_edge)) if t_edge > 0 else 1.0
@@ -1356,6 +1493,8 @@ class Rescuer:
                 else:
                     self.current_node = u
                     self._mid_edge = (u, next_node, frac)
+                if self.recorder is not None:
+                    self.recorder.record_rescuer_edge_end(float(self.env.now), self, f1=frac, interrupted=True)
                 context.release_group_claim(group_id)
                 if coordinator is not None:
                     coordinator.cancel_pending(str(inter.cause))
@@ -1374,7 +1513,7 @@ class Rescuer:
             # 7. Pojedynczy rzut detekcji dla całego zespołu w nowym węźle
             total_pod_mult = pod_mult_base * pipeline.pod_modifier
             if rescuee_state is not None:
-                _, eff_pod = self.search_manager.compute_effective_detection_params(
+                radius_step, eff_pod = self.search_manager.compute_effective_detection_params(
                     rescuee_state=rescuee_state,
                     graph=graph,
                     weather=weather,
@@ -1393,6 +1532,18 @@ class Rescuer:
                     context.release_group_claim(group_id)
                     context.mark_found(group_id, self.current_node)
                     incident.register_victim_found(float(self.env.now))
+                    if self.recorder is not None:
+                        self.recorder.record_wisar_step(
+                            float(self.env.now),
+                            incident.incident_id,
+                            group_id,
+                            u,
+                            next_node,
+                            pipeline.current_stage.name,
+                            radius_step,
+                            eff_pod,
+                        )
+                        self.recorder.record_wisar_found(float(self.env.now), incident, group_id, self.current_node)
                     if coordinator is not None:
                         coordinator.publish_step(
                             PatrolStep(step_index=step_index + 1, from_node=self.current_node, to_node=None)
@@ -1403,6 +1554,17 @@ class Rescuer:
                     )
                     return True
                 context.record_searched_step(u, next_node, eff_pod)
+                if self.recorder is not None:
+                    self.recorder.record_wisar_step(
+                        float(self.env.now),
+                        incident.incident_id,
+                        group_id,
+                        u,
+                        next_node,
+                        pipeline.current_stage.name,
+                        radius_step,
+                        eff_pod,
+                    )
 
             context.release_group_claim(group_id)
             step_index += 1
@@ -1570,6 +1732,9 @@ class Rescuer:
 
         self.state = RescuerState.EVACUATING
         self._active_evacuation_plan = plan
+        if self.recorder is not None:
+            self.recorder.record_incident_status(float(self.env.now), incident, "EVACUATING")
+            self.recorder.record_rescuer_stationary(float(self.env.now), self)
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Rozpoczyna ewakuację ({plan.mode.value}) "
             f"dla {incident.incident_id} -> węzeł {plan.destination_node} "
@@ -1585,13 +1750,17 @@ class Rescuer:
             controller = self.active_quad_controller
             if controller is not None and controller.is_mounted:
                 controller.park_quad(self.current_node)
+                if self.recorder is not None:
+                    self.recorder.record_quad_parked(float(self.env.now), self, self.current_node)
 
         try:
             yield from self._travel_to(plan.destination_node, allow_quad=can_quad_evac)
         finally:
             self._active_evacuation_plan = None
 
-        incident.register_evacuation_arrival(self.agent_id, float(self.env.now))
+        evac_done = incident.register_evacuation_arrival(self.agent_id, float(self.env.now))
+        if evac_done and self.recorder is not None:
+            self.recorder.record_incident_status(float(self.env.now), incident, "EVACUATED")
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Zakończył ewakuację {incident.incident_id} "
             f"w węźle {self.current_node}."
@@ -1609,6 +1778,8 @@ class Rescuer:
             return True
 
         self.state = RescuerState.RETURNING
+        if self.recorder is not None:
+            self.recorder.record_rescuer_stationary(float(self.env.now), self)
 
         if controller is not None and controller.parked_at_node is not None:
             parked_node = controller.parked_at_node
@@ -1621,6 +1792,8 @@ class Rescuer:
                 if not reached_parked:
                     return False
             controller.remount_quad(self.current_node)
+            if self.recorder is not None:
+                self.recorder.record_quad_remounted(float(self.env.now), self)
 
         if self.current_node != self.base_node or self._mid_edge is not None:
             self._log(f"[{self.env.now:.1f} min] {self.agent_id}: Wraca do bazy {self.base_node}...")

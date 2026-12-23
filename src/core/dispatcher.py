@@ -20,6 +20,7 @@ from src.routing.weather_conditions import WeatherConditions
 
 if TYPE_CHECKING:
     from src.core.base import RescueBase
+    from src.visualization.recorder import AbstractSimulationRecorder
 
 
 class Dispatcher:
@@ -32,11 +33,13 @@ class Dispatcher:
         min_group_size: Optional[int] = None,
         verbose: bool = True,
         eligibility_evaluator: Optional["AbstractDispatchEligibilityEvaluator"] = None,
+        recorder: Optional["AbstractSimulationRecorder"] = None,
     ):
         self.env = env
         self.rescuers = rescuers
         self.routing_service = routing_service
         self.verbose: bool = bool(verbose)
+        self.recorder: Optional["AbstractSimulationRecorder"] = recorder
         self.eligibility_evaluator: AbstractDispatchEligibilityEvaluator = (
             eligibility_evaluator or DispatchEligibilityEvaluator()
         )
@@ -61,6 +64,10 @@ class Dispatcher:
                 r.disable_quads = True
             if not self.verbose:
                 r.verbose = False
+            if self.recorder is not None:
+                if getattr(r, "recorder", None) is None:
+                    r.recorder = self.recorder
+                self.recorder.register_rescuer(r)
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -207,6 +214,16 @@ class Dispatcher:
 
         for rescuer in members:
             self._dispatch_rescuer(rescuer, incident, mobilization_delay=mob_delay)
+
+        if self.recorder is not None:
+            role_str = str(getattr(role, "value", role)) if role is not None else None
+            self.recorder.record_patrol_dispatched(
+                float(self.env.now),
+                members,
+                incident,
+                group_id=group.group_id,
+                role_name=role_str,
+            )
 
         return group
 
@@ -407,6 +424,14 @@ class Dispatcher:
                 chosen = full_solo[0][0]
                 incident.rescuer_roles[chosen.agent_id] = MissionRole.FULL_ASSIGNMENT
                 self._dispatch_rescuer(chosen, incident)
+                if self.recorder is not None:
+                    self.recorder.record_patrol_dispatched(
+                        float(self.env.now),
+                        [chosen],
+                        incident,
+                        group_id=None,
+                        role_name=MissionRole.FULL_ASSIGNMENT.value,
+                    )
                 remaining.remove(chosen)
                 dispatched_total += 1
                 needed = max(0, incident.required_rescuers - len(incident.assigned_rescuers))
@@ -542,6 +567,14 @@ class Dispatcher:
                 for rescuer in fallback:
                     incident.rescuer_roles[rescuer.agent_id] = MissionRole.FULL_ASSIGNMENT
                     self._dispatch_rescuer(rescuer, incident)
+                    if self.recorder is not None:
+                        self.recorder.record_patrol_dispatched(
+                            float(self.env.now),
+                            [rescuer],
+                            incident,
+                            group_id=None,
+                            role_name=MissionRole.FULL_ASSIGNMENT.value,
+                        )
                 dispatched_total += len(fallback)
                 needed = max(0, incident.required_rescuers - len(incident.assigned_rescuers))
             # Przy zakazie wyjść solo (allow_solo_departure=False) NIE wysyłamy samotnego ratownika!
@@ -556,6 +589,8 @@ class Dispatcher:
             incident.required_rescuers = eff_required
 
         incident.init_events(self.env)
+        if self.recorder is not None:
+            self.recorder.record_incident_created(float(self.env.now), incident)
 
         # 1. Sprawdzamy ilu ratowników jeszcze potrzeba do tego wypadku
         needed = incident.required_rescuers - len(incident.assigned_rescuers)
@@ -596,6 +631,8 @@ class Dispatcher:
                 )
                 self.pending_incidents.append(incident)
                 self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+                if self.recorder is not None:
+                    self.recorder.record_incident_status(float(self.env.now), incident, "QUEUED")
         else:
             if incident in self.pending_incidents:
                 self.pending_incidents.remove(incident)
@@ -702,6 +739,13 @@ class Dispatcher:
                 f"Porzuca {old_incident.incident_id} ({old_incident.priority.name}) "
                 f"-> Przekierowany do {critical_incident.incident_id} ({critical_incident.priority.name})!"
             )
+            if self.recorder is not None:
+                self.recorder.record_triage_preemption(
+                    float(self.env.now),
+                    to_redirect,
+                    old_incident,
+                    critical_incident,
+                )
 
             for r in to_redirect:
                 if r.patrol_group is not None:
@@ -776,6 +820,13 @@ class Dispatcher:
             f"Porzuca {old_incident.incident_id} ({old_incident.priority.name}) "
             f"-> Przekierowany do {critical_incident.incident_id} ({critical_incident.priority.name})!"
         )
+        if self.recorder is not None:
+            self.recorder.record_triage_preemption(
+                float(self.env.now),
+                [victim_rescuer],
+                old_incident,
+                critical_incident,
+            )
 
         if old_group is not None:
             old_group.remove_member(victim_rescuer)
@@ -833,10 +884,17 @@ class Dispatcher:
                         f"zgłoszenie {incident.incident_id} ({incident.priority.name}) "
                         f"[{len(incident.assigned_rescuers) + 1}/{incident.required_rescuers} ratowników]!"
                     )
-                    incident.rescuer_roles[rescuer.agent_id] = (
-                        verdict.assigned_role or MissionRole.FULL_ASSIGNMENT
-                    )
+                    assigned_role = verdict.assigned_role or MissionRole.FULL_ASSIGNMENT
+                    incident.rescuer_roles[rescuer.agent_id] = assigned_role
                     self._dispatch_rescuer(rescuer, incident)
+                    if self.recorder is not None:
+                        self.recorder.record_patrol_dispatched(
+                            float(self.env.now),
+                            [rescuer],
+                            incident,
+                            group_id=None,
+                            role_name=assigned_role.value,
+                        )
 
                     if len(incident.assigned_rescuers) >= incident.required_rescuers:
                         self.pending_incidents.remove(incident)
@@ -1079,6 +1137,14 @@ class Dispatcher:
             for r in trail_unit:
                 incident.rescuer_roles[r.agent_id] = MissionRole.FIRST_RESPONDER
                 self._dispatch_rescuer(r, incident)
+                if self.recorder is not None:
+                    self.recorder.record_patrol_dispatched(
+                        float(self.env.now),
+                        [r],
+                        incident,
+                        group_id=None,
+                        role_name=MissionRole.FIRST_RESPONDER.value,
+                    )
 
         if self.patrol_policy.is_group_mode or len(equipped_base_unit) > 1:
             self._form_and_dispatch_group(equipped_base_unit, incident, role=MissionRole.EQUIPMENT_SUPPORT)
@@ -1086,9 +1152,19 @@ class Dispatcher:
             for r in equipped_base_unit:
                 incident.rescuer_roles[r.agent_id] = MissionRole.EQUIPMENT_SUPPORT
                 self._dispatch_rescuer(r, incident)
+                if self.recorder is not None:
+                    self.recorder.record_patrol_dispatched(
+                        float(self.env.now),
+                        [r],
+                        incident,
+                        group_id=None,
+                        role_name=MissionRole.EQUIPMENT_SUPPORT.value,
+                    )
 
         # Rozszerzamy barierę arrival_events do pełnego składu obu zespołów (brak przedwczesnego startu AllOf)
         incident.init_events(self.env)
+        if self.recorder is not None:
+            self.recorder.record_incident_created(float(self.env.now), incident)
         while len(incident.arrival_events) < len(incident.assigned_rescuers):
             incident.arrival_events.append(self.env.event())
 
@@ -1121,6 +1197,8 @@ class Dispatcher:
             f"[{self.env.now:.1f} min] [SHIFT HANDOVER] Patrol {departing_group.group_id} "
             f"schodzi z poszukiwań {incident.incident_id} z powodu rezerwy energii — dysponowanie świeżej zmiany."
         )
+        if self.recorder is not None:
+            self.recorder.record_shift_handover(float(self.env.now), incident, departing_group)
 
         if incident not in self.pending_incidents:
             self.pending_incidents.append(incident)

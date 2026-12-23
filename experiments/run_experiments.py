@@ -49,6 +49,7 @@ from src.routing.routing_interface import AbstractRoutingService
 
 
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "experiments" / "output"
+DEFAULT_EXPERIMENT_REPLAYS_DIR = PROJECT_ROOT / "data" / "replays" / "experiments"
 
 
 # ==============================================================================
@@ -310,6 +311,8 @@ def run_experiment_campaign(
     off_peak_mean: Optional[float] = None,
     verbose: bool = False,
     show_progress: bool = True,
+    save_sample_replays: bool = False,
+    replays_dir: Optional[Union[str, Path]] = None,
 ) -> List[ExperimentResult]:
     """
     Programowy punkt wejścia kampanii Monte Carlo.
@@ -381,6 +384,12 @@ def run_experiment_campaign(
             base_seed=base_seed,
             peak_mean=peak_mean,
             off_peak_mean=off_peak_mean,
+            save_sample_replays_dir=(
+                (Path(replays_dir) if replays_dir is not None else DEFAULT_EXPERIMENT_REPLAYS_DIR)
+                if save_sample_replays
+                else None
+            ),
+            candidate_bases=catalog.all_candidates(),
         )
         results.append(res)
         print(ExperimentExporter.format_console_table(res))
@@ -483,6 +492,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help="Wycisza bieżące komunikaty postępu replikacji w terminalu.",
     )
+    parser.add_argument(
+        "--save-sample-replays",
+        action="store_true",
+        default=False,
+        help="Nagrywa pierwszą replikację każdego badanego wariantu do pliku *.replay.json dla odtwarzacza 3D.",
+    )
+    parser.add_argument(
+        "--replays-dir",
+        type=str,
+        default=str(DEFAULT_EXPERIMENT_REPLAYS_DIR),
+        help="Katalog wyjściowy na próbki *.replay.json (domyślnie: data/replays/experiments).",
+    )
     return parser.parse_args(argv)
 
 
@@ -505,6 +526,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         fitness_fn=fitness_fn,
         verbose=args.verbose,
         show_progress=not args.quiet,
+        save_sample_replays=args.save_sample_replays,
+        replays_dir=args.replays_dir,
     )
 
 

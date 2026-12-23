@@ -14,6 +14,7 @@ Kluczowe punkty rozszerzalności (Wzorzec Strategii / Dependency Injection):
 from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -32,6 +33,7 @@ from src.metrics.simulation_runner import (
 )
 from src.routing.routing_interface import AbstractRoutingService
 from src.routing.weather_conditions import WeatherConditions
+from src.visualization.recorder import SimulationRecorder
 
 
 FitnessFunction = Callable[[SimulationResults, SimulationConfig], float]
@@ -681,6 +683,8 @@ class MonteCarloRunner:
         base_seed: Optional[int] = None,
         peak_mean: Optional[float] = None,
         off_peak_mean: Optional[float] = None,
+        save_sample_replays_dir: Optional[Union[str, Path]] = None,
+        candidate_bases: Optional[Sequence[RescueBase]] = None,
     ) -> ExperimentResult:
         """
         Wykonuje `replications` niezależnych replikacji z metodą Common Random Numbers (CRN):
@@ -753,6 +757,13 @@ class MonteCarloRunner:
                 alloc_rng = np.random.default_rng(seed * 1009 + v_idx * 37 + rep_idx)
                 bases = variant.allocation_provider(rep_idx, alloc_rng)
 
+                rep_recorder: Optional[SimulationRecorder] = None
+                if save_sample_replays_dir is not None and rep_idx == 0:
+                    rep_recorder = SimulationRecorder(
+                        scenario_name=f"{scenario.title} — {variant.name} (rep 1, seed={seed})",
+                        graph=self.graph if self.graph is not None else getattr(self.routing_service, "graph", None),
+                    )
+
                 sim_res = run_simulation_evaluation(
                     allocation=bases,
                     benchmark_incidents=dataset,
@@ -763,7 +774,22 @@ class MonteCarloRunner:
                     weather_profile=variant.weather_profile,
                     patrol_profile=variant.patrol_profile,
                     verbose=self.verbose,
+                    recorder=rep_recorder,
+                    scenario_name=(
+                        rep_recorder.scenario_name if rep_recorder is not None else None
+                    ),
+                    candidate_bases=candidate_bases,
                 )
+
+                if rep_recorder is not None and save_sample_replays_dir is not None:
+                    safe_var = re.sub(r"[^a-zA-Z0-9_-]+", "_", variant.name.strip()).strip("_")
+                    replay_file = (
+                        Path(save_sample_replays_dir)
+                        / f"{scenario.scenario_id}__{safe_var}__seed{seed}.replay.json"
+                    )
+                    saved_rp = rep_recorder.save_to_json(replay_file, compact=True)
+                    if self.show_progress:
+                        print(f"     [REPLAY] Zapisano próbkę 3D: {saved_rp}", flush=True)
 
                 row: Dict[str, float] = {"replication": float(rep_idx), "seed": float(seed)}
                 for spec in self.metrics:
