@@ -211,6 +211,9 @@ class EvacuationPolicy(AbstractEvacuationPolicy):
             if graph is not None and graph.has_edge(u, v):
                 geom = extract_edge_geometry(graph, u, v)
                 if abs(geom.slope_ratio) > self._kinematics.steep_slope_threshold:
-                    return max(0.05, safe_base * self._kinematics.stretcher_steep_speed_ratio)
+                    return max(
+                        0.05,
+                        safe_base * min(float(plan.speed_multiplier), self._kinematics.stretcher_steep_speed_ratio),
+                    )
 
         return max(0.05, safe_base * float(plan.speed_multiplier))

@@ -352,11 +352,187 @@ class Dispatcher:
 
         return best_eta, best_unit
 
+    def _ensure_idle_recovery_watchers(self) -> None:
+        """Budzi/uruchamia procesy regeneracji dla uśpionych ratowników w bazach, gdy czeka kolejka."""
+        for r in self.rescuers:
+            if hasattr(r, "ensure_idle_recovery_watcher"):
+                r.ensure_idle_recovery_watcher()
+
+    def _compute_regenerating_reserved_bases(
+        self,
+        available: Sequence[Rescuer],
+        high_incidents: Sequence[Incident],
+    ) -> Dict[Tuple[Any, ...], Priority]:
+        """
+        Rezerwuje bazy z regenerującymi się ratownikami (< 85% glikogenu) pod oczekujące
+        zgłoszenia HIGH/CRITICAL, dla których te bazy dysponują wymaganym sprzętem (AED/nosze).
+        Zapobiega inwersji priorytetów (podkradaniu regenerującej się bazy przez LOW/MEDIUM).
+        """
+        enforce_energy = bool(
+            getattr(getattr(self.eligibility_evaluator, "config", None), "enforce_energy_threshold", False)
+        )
+        if not enforce_energy or not available or not high_incidents:
+            return {}
+
+        now_min = float(self.env.now)
+        min_unit = 1 if self.patrol_policy.allow_solo_departure else self.patrol_policy.min_patrol_size
+        enforce_eq = bool(
+            getattr(getattr(self.eligibility_evaluator, "config", None), "enforce_equipment_check", False)
+        ) and self.eligibility_evaluator.fleet_manages_equipment(self.rescuers)
+        equipment_policy = getattr(self.eligibility_evaluator, "equipment_policy", None)
+
+        clusters_map: Dict[Tuple[Any, ...], List[Rescuer]] = defaultdict(list)
+        for r in available:
+            clusters_map[self._location_key(r)].append(r)
+
+        reserved: Dict[Tuple[Any, ...], Priority] = {}
+        for inc in high_incidents:
+            if inc.is_resolved or inc.priority < Priority.HIGH:
+                continue
+            if len(inc.assigned_rescuers) >= inc.required_rescuers:
+                continue
+
+            still_needed = set()
+            if enforce_eq and equipment_policy is not None:
+                assigned_objs = [r for r in self.rescuers if r.agent_id in inc.assigned_rescuers]
+                still_needed = equipment_policy.missing_equipment_on_incident(inc, assigned_objs)
+
+            for loc_key, cluster in clusters_map.items():
+                if not loc_key or loc_key[0] != "BASE" or not self._is_unit_at_home_base(cluster):
+                    continue
+                cluster_elig = [r for r in cluster if r.agent_id not in inc.assigned_rescuers]
+                if len(cluster_elig) < min_unit:
+                    continue
+
+                rested_85 = sum(
+                    1
+                    for r in cluster_elig
+                    if getattr(r, "energy_tracker", None) is None
+                    or r.energy_tracker.energy_ratio(now_min) >= 0.85
+                )
+                has_regen = any(
+                    getattr(r, "energy_tracker", None) is not None
+                    and r.energy_tracker.energy_ratio(now_min) < 0.85
+                    for r in cluster_elig
+                )
+                if not has_regen or rested_85 >= min_unit:
+                    continue
+
+                if still_needed and equipment_policy is not None:
+                    accessible = equipment_policy.equipment_accessible_to_unit(cluster_elig)
+                    if not still_needed.issubset(accessible):
+                        continue
+
+                prev_prio = reserved.get(loc_key)
+                if prev_prio is None or inc.priority > prev_prio:
+                    reserved[loc_key] = inc.priority
+
+        return reserved
+
+    def _sort_pending_incidents(self) -> None:
+        """Sortuje kolejkę malejąco po priorytecie, dając pierwszeństwo akcjom z częściową obsadą."""
+        self.pending_incidents.sort(
+            key=lambda inc: (int(inc.priority), len(inc.assigned_rescuers) > 0),
+            reverse=True,
+        )
+
+    def _has_open_partial_non_search(self, exclude_incident: Optional[Incident] = None) -> bool:
+        """Sprawdza, czy w kolejce czeka już inne nierozwiązane zgłoszenie nie-SEARCH z częściową obsadą."""
+        return any(
+            other is not exclude_incident
+            and not other.is_resolved
+            and str(other.incident_type).upper() != "SEARCH"
+            and 0 < len(other.assigned_rescuers) < other.required_rescuers
+            for other in self.pending_incidents
+        )
+
+    def _collect_preemption_candidates(self, critical_incident: Incident) -> List[Rescuer]:
+        """Zbiera kandydatów do wywłaszczenia (dla CRITICAL także oczekujących na barierze AllOf w ON_SCENE)."""
+        preemptible_states = {RescuerState.EN_ROUTE, RescuerState.MOBILIZING, RescuerState.SEARCHING}
+        candidates = [
+            r
+            for r in self.rescuers
+            if (
+                r.state in preemptible_states
+                or (
+                    critical_incident.priority == Priority.CRITICAL
+                    and r.state == RescuerState.ON_SCENE
+                    and bool(getattr(r, "_waiting_for_team_assembly", False))
+                )
+            )
+            and r.current_incident is not None
+            and r.current_incident != critical_incident
+            and r.current_incident.priority < critical_incident.priority
+            and r.agent_id not in critical_incident.assigned_rescuers
+        ]
+        if not self.patrol_policy.allow_solo_departure and self.patrol_policy.min_patrol_size > 1:
+            candidate_ids = {id(r) for r in candidates}
+            # Nie rozrywamy grupy czekającej na barierze AllOf w ON_SCENE.
+            filtered: List[Rescuer] = []
+            for r in candidates:
+                if (
+                    r.state == RescuerState.ON_SCENE
+                    and r.patrol_group is not None
+                    and any(id(m) not in candidate_ids for m in r.patrol_group.members)
+                ):
+                    continue
+                filtered.append(r)
+            return filtered
+        return candidates
+
+    def _estimate_preemptible_complement(self, incident: Incident) -> int:
+        """Bez mutacji stanu szacuje liczbę ratowników możliwych do dobrania przez wywłaszczenie."""
+        if incident.priority < Priority.HIGH:
+            return 0
+        candidates = self._collect_preemption_candidates(incident)
+        if not candidates:
+            return 0
+        now_min = float(self.env.now)
+        if not self.patrol_policy.allow_solo_departure and self.patrol_policy.min_patrol_size > 1:
+            min_size = self.patrol_policy.min_patrol_size
+            grouped_units: Dict[Any, List[Rescuer]] = {}
+            for r in candidates:
+                unit_key = r.patrol_group.group_id if r.patrol_group is not None else f"SOLO_{r.agent_id}"
+                grouped_units.setdefault(unit_key, []).append(r)
+            total = 0
+            for u in grouped_units.values():
+                if len(u) < min_size:
+                    continue
+                verdict = self.eligibility_evaluator.evaluate_candidate_unit(
+                    unit=u,
+                    unit_eta_min=self._estimate_cluster_eta(u, incident.target_node),
+                    incident=incident,
+                    fleet=self.rescuers,
+                    routing_service=self.routing_service,
+                    now_min=now_min,
+                    best_equipped_base_eta_min=None,
+                    weather=self.weather,
+                )
+                if verdict.decision != CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY:
+                    total += len(u)
+            return total
+        return sum(
+            1
+            for r in candidates
+            if self.eligibility_evaluator.evaluate_candidate_unit(
+                unit=[r],
+                unit_eta_min=self._estimate_rescuer_eta(r, incident.target_node),
+                incident=incident,
+                fleet=self.rescuers,
+                routing_service=self.routing_service,
+                now_min=now_min,
+                best_equipped_base_eta_min=None,
+                weather=self.weather,
+            ).decision
+            != CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+        )
+
     def _dispatch_available_to_incident(
         self,
         available: List[Rescuer],
         incident: Incident,
         needed: int,
+        preemptible_complement_count: int = 0,
     ) -> int:
         """
         Przydziela dostępnych ratowników do incydentu z poszanowaniem polityki grup (`PatrolPolicy`),
@@ -449,7 +625,7 @@ class Dispatcher:
             # gdy brakuje < min_unit osób (np. 1 do 4-os. noszy), wysyłamy bezpieczną parę wsparcia (min_unit).
             effective_needed = (
                 needed
-                if (self.patrol_policy.allow_solo_departure or is_search_incident)
+                if self.patrol_policy.allow_solo_departure
                 else max(needed, min_unit)
             )
             evaluated_clusters = self._evaluate_candidate_clusters(remaining_pool, incident)
@@ -521,6 +697,18 @@ class Dispatcher:
                 dispatched_total += len(best_group)
                 needed = max(0, incident.required_rescuers - len(incident.assigned_rescuers))
                 break
+
+            # Reguła 2.1: utrzymujemy maksymalnie 1 otwartą połówkę dla akcji AllOf (nie-SEARCH).
+            if (
+                self.patrol_policy.is_group_mode
+                and not self.patrol_policy.allow_solo_departure
+                and not is_search_incident
+                and len(incident.assigned_rescuers) == 0
+                and self._has_open_partial_non_search(exclude_incident=incident)
+            ):
+                dispatchable_now = sum(len(c) for c, _ in full_clusters if len(c) >= min_unit)
+                if dispatchable_now + preemptible_complement_count < needed:
+                    break
 
             # B. Szukamy bezpiecznych podgrup o rozmiarze >= min_unit z pojedynczych baz (np. 2+2 dla noszy 4-os.)
             sub_candidates: List[Tuple[float, List[Rescuer]]] = []
@@ -610,8 +798,99 @@ class Dispatcher:
             and r.agent_id not in incident.assigned_rescuers
         ]
 
+        # Reguła 2.1: przed otwarciem nowej połówki priorytetowo domykamy czekające akcje z częściową obsadą
+        if available and self.pending_incidents:
+            self.pending_incidents = [inc for inc in self.pending_incidents if not inc.is_resolved]
+            self._sort_pending_incidents()
+            for pending_inc in list(self.pending_incidents):
+                if (
+                    pending_inc is incident
+                    or pending_inc.priority < incident.priority
+                    or not (0 < len(pending_inc.assigned_rescuers) < pending_inc.required_rescuers)
+                ):
+                    continue
+                avail_for_p = [
+                    r
+                    for r in self.rescuers
+                    if r.state in (RescuerState.IDLE, RescuerState.RETURNING)
+                    and r.current_incident is None
+                    and r.agent_id not in pending_inc.assigned_rescuers
+                ]
+                if not avail_for_p:
+                    break
+                p_needed = pending_inc.required_rescuers - len(pending_inc.assigned_rescuers)
+                if p_needed > 0:
+                    self._dispatch_available_to_incident(avail_for_p, pending_inc, p_needed)
+                if len(pending_inc.assigned_rescuers) >= pending_inc.required_rescuers and pending_inc in self.pending_incidents:
+                    self.pending_incidents.remove(pending_inc)
+            available = [
+                r for r in self.rescuers
+                if r.state in [RescuerState.IDLE, RescuerState.RETURNING]
+                and r.current_incident is None
+                and r.agent_id not in incident.assigned_rescuers
+            ]
+
         if available:
-            self._dispatch_available_to_incident(available, incident, needed)
+            higher_pending = [
+                p
+                for p in self.pending_incidents
+                if p is not incident
+                and not p.is_resolved
+                and p.priority >= Priority.HIGH
+                and p.priority > incident.priority
+                and len(p.assigned_rescuers) < p.required_rescuers
+            ]
+            for pending_hi in higher_pending:
+                avail_for_p = [
+                    r
+                    for r in self.rescuers
+                    if r.state in (RescuerState.IDLE, RescuerState.RETURNING)
+                    and r.current_incident is None
+                    and r.agent_id not in pending_hi.assigned_rescuers
+                ]
+                if not avail_for_p:
+                    break
+                p_needed = pending_hi.required_rescuers - len(pending_hi.assigned_rescuers)
+                if p_needed > 0:
+                    self._dispatch_available_to_incident(avail_for_p, pending_hi, p_needed)
+                if (
+                    len(pending_hi.assigned_rescuers) >= pending_hi.required_rescuers
+                    and pending_hi in self.pending_incidents
+                ):
+                    self.pending_incidents.remove(pending_hi)
+
+            available = [
+                r for r in self.rescuers
+                if r.state in [RescuerState.IDLE, RescuerState.RETURNING]
+                and r.current_incident is None
+                and r.agent_id not in incident.assigned_rescuers
+            ]
+            still_higher = [
+                p
+                for p in higher_pending
+                if not p.is_resolved and len(p.assigned_rescuers) < p.required_rescuers
+            ]
+            if still_higher and available:
+                reserved = self._compute_regenerating_reserved_bases(available, still_higher)
+                if reserved:
+                    available = [
+                        r
+                        for r in available
+                        if reserved.get(self._location_key(r), 0) <= incident.priority
+                    ]
+
+        if available:
+            preempt_comp = (
+                self._estimate_preemptible_complement(incident)
+                if incident.priority >= Priority.HIGH
+                else 0
+            )
+            self._dispatch_available_to_incident(
+                available,
+                incident,
+                needed,
+                preemptible_complement_count=preempt_comp,
+            )
             needed = incident.required_rescuers - len(incident.assigned_rescuers)
 
         # 3. Jeśli nadal brakuje ratowników, a priorytet jest wysoki -> triage / wywłaszczenie w pętli
@@ -630,9 +909,10 @@ class Dispatcher:
                     f"wymaga jeszcze {needed}/{incident.required_rescuers} ratowników. Trafia do kolejki."
                 )
                 self.pending_incidents.append(incident)
-                self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+                self._sort_pending_incidents()
                 if self.recorder is not None:
                     self.recorder.record_incident_status(float(self.env.now), incident, "QUEUED")
+            self._ensure_idle_recovery_watchers()
         else:
             if incident in self.pending_incidents:
                 self.pending_incidents.remove(incident)
@@ -644,12 +924,12 @@ class Dispatcher:
         mobilization_delay: Optional[float] = None,
     ):
         if (
-            rescuer.state == RescuerState.RETURNING
+            rescuer.state in (RescuerState.RETURNING, RescuerState.IDLE)
             and rescuer.process
             and rescuer.process.is_alive
             and rescuer.process is not self.env.active_process
         ):
-            rescuer.process.interrupt(f"Przekierowanie z powrotu do {incident.incident_id}")
+            rescuer.process.interrupt(f"Przekierowanie do {incident.incident_id}")
             rescuer.assign_incident(incident, mobilization_delay=mobilization_delay)
         else:
             rescuer.assign_incident(incident, mobilization_delay=mobilization_delay)
@@ -661,15 +941,7 @@ class Dispatcher:
         (lub bezpieczne podgrupy >= min_patrol_size), nigdy nie zostawiając pojedynczego ratownika samego w górach.
         Zwraca liczbę przekierowanych ratowników (0 jeśli brak kandydatów).
         """
-        preemptible_states = {RescuerState.EN_ROUTE, RescuerState.MOBILIZING, RescuerState.SEARCHING}
-        candidates = [
-            r for r in self.rescuers
-            if r.state in preemptible_states
-            and r.current_incident is not None
-            and r.current_incident != critical_incident
-            and r.current_incident.priority < critical_incident.priority
-            and r.agent_id not in critical_incident.assigned_rescuers
-        ]
+        candidates = self._collect_preemption_candidates(critical_incident)
         if not candidates:
             return 0
 
@@ -700,10 +972,11 @@ class Dispatcher:
             if not valid_units:
                 return 0
 
-            # Wybieramy najniższy priorytet porzucanej akcji, a w razie remisu najkrótsze ETA grupy
+            # Wybieramy najpierw patrole w drodze (0) zamiast czekających w ON_SCENE (1), następnie najniższy priorytet i najkrótsze ETA
             victim_unit = min(
                 valid_units,
                 key=lambda unit: (
+                    int(any(r.state == RescuerState.ON_SCENE for r in unit)),
                     int(unit[0].current_incident.priority),
                     self._estimate_cluster_eta(unit, critical_incident.target_node),
                 ),
@@ -760,7 +1033,7 @@ class Dispatcher:
 
             if old_incident not in self.pending_incidents and not old_incident.is_resolved:
                 self.pending_incidents.append(old_incident)
-                self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+                self._sort_pending_incidents()
 
             quad_cap = max(1, QuadGaragePolicyConfig().quad_capacity)
             perm_quads = sum(1 for r in to_redirect if r.has_permanent_quad)
@@ -808,6 +1081,7 @@ class Dispatcher:
         victim_rescuer = min(
             energy_ok_candidates,
             key=lambda r: (
+                int(r.state == RescuerState.ON_SCENE),
                 int(r.current_incident.priority),
                 self._estimate_rescuer_eta(r, critical_incident.target_node),
             ),
@@ -838,7 +1112,7 @@ class Dispatcher:
 
         if old_incident not in self.pending_incidents and not old_incident.is_resolved:
             self.pending_incidents.append(old_incident)
-            self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+            self._sort_pending_incidents()
         if victim_rescuer.process and victim_rescuer.process.is_alive:
             critical_incident.rescuer_roles[victim_rescuer.agent_id] = MissionRole.FULL_ASSIGNMENT
             victim_rescuer.process.interrupt(f"Triage: {critical_incident.incident_id}")
@@ -856,12 +1130,27 @@ class Dispatcher:
         if not self.pending_incidents:
             return False
 
-        # Sortujemy kolejkę po priorytecie (najważniejsze pierwsze)
-        self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+        # Sortujemy kolejkę po priorytecie (najważniejsze pierwsze, rozpoczęte przed nierozpoczętymi)
+        self._sort_pending_incidents()
 
         if not self.patrol_policy.is_group_mode:
+            now_min = float(self.env.now)
+            reserved_prio: Optional[Priority] = None
+            is_solo_regen_in_base = (
+                rescuer.current_node == rescuer.base_node
+                and rescuer._mid_edge is None
+                and getattr(rescuer, "energy_tracker", None) is not None
+                and rescuer.energy_tracker.energy_ratio(now_min) < 0.85
+            )
+            enforce_eq = bool(
+                getattr(getattr(self.eligibility_evaluator, "config", None), "enforce_equipment_check", False)
+            ) and self.eligibility_evaluator.fleet_manages_equipment(self.rescuers)
+            equipment_policy = getattr(self.eligibility_evaluator, "equipment_policy", None)
+
             for incident in list(self.pending_incidents):
                 if rescuer.agent_id in incident.assigned_rescuers:
+                    continue
+                if reserved_prio is not None and incident.priority < reserved_prio:
                     continue
 
                 needed = incident.required_rescuers - len(incident.assigned_rescuers)
@@ -872,11 +1161,24 @@ class Dispatcher:
                         incident=incident,
                         fleet=self.rescuers,
                         routing_service=self.routing_service,
-                        now_min=float(self.env.now),
+                        now_min=now_min,
                         best_equipped_base_eta_min=None,
                         weather=self.weather,
                     )
                     if not verdict.is_eligible:
+                        if (
+                            is_solo_regen_in_base
+                            and incident.priority >= Priority.HIGH
+                            and verdict.decision == CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+                        ):
+                            has_eq = True
+                            if enforce_eq and equipment_policy is not None:
+                                assigned_objs = [r for r in self.rescuers if r.agent_id in incident.assigned_rescuers]
+                                still_needed = equipment_policy.missing_equipment_on_incident(incident, assigned_objs)
+                                accessible = equipment_policy.equipment_accessible_to_unit([rescuer])
+                                has_eq = still_needed.issubset(accessible)
+                            if has_eq and (reserved_prio is None or incident.priority > reserved_prio):
+                                reserved_prio = incident.priority
                         continue
 
                     self._log(
@@ -914,6 +1216,7 @@ class Dispatcher:
         if not self._has_dispatchable_group_unit(base_available):
             return False
 
+        reserved_base_prio: Dict[Tuple[Any, ...], Priority] = {}
         for incident in list(self.pending_incidents):
             needed = incident.required_rescuers - len(incident.assigned_rescuers)
             if needed <= 0:
@@ -921,24 +1224,43 @@ class Dispatcher:
                     self.pending_incidents.remove(incident)
                 continue
 
-            available = [r for r in base_available if r.agent_id not in incident.assigned_rescuers]
+            available = [
+                r
+                for r in base_available
+                if r.agent_id not in incident.assigned_rescuers
+                and reserved_base_prio.get(self._location_key(r), 0) <= incident.priority
+            ]
             if not self._has_dispatchable_group_unit(available):
+                if incident.priority >= Priority.HIGH:
+                    new_res = self._compute_regenerating_reserved_bases(base_available, [incident])
+                    for lk, pr in new_res.items():
+                        if lk not in reserved_base_prio or pr > reserved_base_prio[lk]:
+                            reserved_base_prio[lk] = pr
                 continue
 
             dispatched = self._dispatch_available_to_incident(available, incident, needed)
             if dispatched > 0:
                 if len(incident.assigned_rescuers) >= incident.required_rescuers and incident in self.pending_incidents:
                     self.pending_incidents.remove(incident)
-                if rescuer.current_incident is not None:
-                    return True
                 base_available = [
                     r
                     for r in self.rescuers
                     if r.state in (RescuerState.IDLE, RescuerState.RETURNING)
                     and r.current_incident is None
                 ]
-                if not self._has_dispatchable_group_unit(base_available):
-                    break
+
+            if (
+                incident.priority >= Priority.HIGH
+                and len(incident.assigned_rescuers) < incident.required_rescuers
+                and base_available
+            ):
+                new_res = self._compute_regenerating_reserved_bases(base_available, [incident])
+                for lk, pr in new_res.items():
+                    if lk not in reserved_base_prio or pr > reserved_base_prio[lk]:
+                        reserved_base_prio[lk] = pr
+
+            if not self._has_dispatchable_group_unit(base_available):
+                break
 
         return rescuer.current_incident is not None
 
@@ -1106,6 +1428,51 @@ class Dispatcher:
                 best_equipped_base_eta_min=best_base_eta,
                 weather=self.weather,
             )
+            if (
+                verdict.decision == CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+                and self._is_unit_at_home_base(cluster)
+                and len(cluster) > min_unit
+            ):
+                passing = [
+                    r
+                    for r in cluster
+                    if self.eligibility_evaluator.evaluate_candidate_unit(
+                        unit=[r],
+                        unit_eta_min=self._estimate_rescuer_eta(r, incident.target_node),
+                        incident=incident,
+                        fleet=self.rescuers,
+                        routing_service=self.routing_service,
+                        now_min=now_min,
+                        best_equipped_base_eta_min=best_base_eta,
+                        weather=self.weather,
+                    ).decision
+                    != CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+                ]
+                if len(passing) >= min_unit:
+                    passing.sort(
+                        key=lambda r: (
+                            self._estimate_rescuer_eta(r, incident.target_node),
+                            -(
+                                r.energy_tracker.energy_ratio(now_min)
+                                if getattr(r, "energy_tracker", None) is not None
+                                else 1.0
+                            ),
+                        )
+                    )
+                    sub_eta = self._estimate_cluster_eta(passing, incident.target_node)
+                    sub_verdict = self.eligibility_evaluator.evaluate_candidate_unit(
+                        unit=passing,
+                        unit_eta_min=sub_eta,
+                        incident=incident,
+                        fleet=self.rescuers,
+                        routing_service=self.routing_service,
+                        now_min=now_min,
+                        best_equipped_base_eta_min=best_base_eta,
+                        weather=self.weather,
+                    )
+                    if sub_verdict.decision != CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY:
+                        evaluated.append((passing, sub_verdict))
+                        continue
             evaluated.append((cluster, verdict))
 
         evaluated.sort(key=lambda item: item[1].estimated_eta_min)
@@ -1202,7 +1569,7 @@ class Dispatcher:
 
         if incident not in self.pending_incidents:
             self.pending_incidents.append(incident)
-            self.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+            self._sort_pending_incidents()
 
         needed = max(0, incident.required_rescuers - len(incident.assigned_rescuers))
         if needed <= 0:
@@ -1220,4 +1587,6 @@ class Dispatcher:
             self._dispatch_available_to_incident(available, incident, needed)
             if len(incident.assigned_rescuers) >= incident.required_rescuers and incident in self.pending_incidents:
                 self.pending_incidents.remove(incident)
+        if len(incident.assigned_rescuers) < incident.required_rescuers:
+            self._ensure_idle_recovery_watchers()
 

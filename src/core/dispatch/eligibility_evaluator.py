@@ -68,24 +68,24 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         """
         return any(getattr(r, "base", None) is not None for r in fleet)
 
-    def _verify_unit_energy_budget(
+    def _evaluate_unit_energy_budgets(
         self,
         unit: Sequence["Rescuer"],
         incident: "Incident",
         routing_service: AbstractRoutingService,
         now_min: float,
         weather: Optional[WeatherConditions] = None,
-    ) -> tuple[bool, float]:
+    ) -> tuple[bool, bool, float]:
         """
         Weryfikuje budżet energetyczny wszystkich członków zespołu przy pomocy `energy_estimator`
         (Pandolf 1977 / Santee 2001 / Baubin 1996 / Campbell-Sullivan 2021 / Wu & Wang 2002).
 
-        Zwraca krotkę `(wszyscy_spełniają_rezerwę, maksymalny_szacowany_koszt_kJ)`.
+        Zwraca krotkę `(all_full_mission_ok, all_base_departure_ok, max_est_kj)`.
         """
         from src.core.rescuer import RescuerState
 
         if not unit:
-            return False, 0.0
+            return False, False, 0.0
 
         req_eq = self.equipment_policy.required_equipment(incident)
         load_spec = self.equipment_policy.load_spec
@@ -106,8 +106,10 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
         )
 
         all_ok = True
+        all_base_ok = True
         max_est_kj = 0.0
         profile_kj_cache: dict[tuple[object, ...], float] = {}
+        outbound_scene_cache: dict[tuple[object, ...], tuple[float, float]] = {}
 
         for rescuer in unit:
             tracker = getattr(rescuer, "energy_tracker", None)
@@ -222,9 +224,74 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
                 profile_kj_cache[profile_key] = est_kj
             max_est_kj = max(max_est_kj, est_kj)
 
-            if not tracker.can_afford_kj(now_min, est_kj):
+            member_can_afford = tracker.can_afford_kj(now_min, est_kj)
+            if not member_can_afford:
                 all_ok = False
 
+            # Dwupoziomowa bramka dla patrolu startującego z macierzystej bazy (unikamy 0-krokowego
+            # ping-ponga SEARCH przy 30.01% oraz wiecznej blokady odległych węzłów DEM przy 100%).
+            e_ratio = tracker.energy_ratio(now_min)
+            if e_ratio < 0.85:
+                avail_kj = tracker.current_energy_kj(now_min)
+                e_max = tracker.physiology.max_glycogen_kj
+                reserve_kj = max(0.0, tracker.physiology.min_mission_reserve_ratio) * e_max
+                if hasattr(self.energy_estimator, "estimate_outbound_and_scene_kj"):
+                    out_key = (
+                        rescuer.current_node,
+                        round(eff_foot_speed, 6),
+                        round(outbound_load_kg, 4),
+                        is_mounted,
+                        round(quad_speed, 4),
+                    )
+                    out_scene = outbound_scene_cache.get(out_key)
+                    if out_scene is None:
+                        out_scene = self.energy_estimator.estimate_outbound_and_scene_kj(
+                            start_node=rescuer.current_node,
+                            target_node=incident.target_node,
+                            routing_service=routing_service,
+                            rescue_duration_min=float(incident.rescue_duration),
+                            foot_speed_factor=eff_foot_speed,
+                            outbound_load_kg=outbound_load_kg,
+                            on_scene_mode=on_scene_mode,
+                            weather=weather,
+                            is_quad_mounted=is_mounted,
+                            quad_speed_factor=quad_speed,
+                        )
+                        outbound_scene_cache[out_key] = out_scene
+                    e_outbound_kj, e_scene_kj = out_scene
+                    if is_cardiac:
+                        # NZK ma pierwszeństwo przed 15% rezerwą powrotną — wystarczy energia na dojście.
+                        member_base_ok = avail_kj > (e_outbound_kj + 1e-9)
+                    elif inc_type == "SEARCH":
+                        # Po dotarciu na LKP musi zostać >= 25% (> 20% progu fresh_first_step).
+                        member_base_ok = (avail_kj - e_outbound_kj) >= (0.25 * e_max - 1e-9)
+                    else:
+                        member_base_ok = member_can_afford or (
+                            (avail_kj - (e_outbound_kj + e_scene_kj)) >= (reserve_kj - 1e-9)
+                        )
+                else:
+                    member_base_ok = member_can_afford
+                if not member_base_ok:
+                    all_base_ok = False
+
+        return all_ok, all_base_ok, max_est_kj
+
+    def _verify_unit_energy_budget(
+        self,
+        unit: Sequence["Rescuer"],
+        incident: "Incident",
+        routing_service: AbstractRoutingService,
+        now_min: float,
+        weather: Optional[WeatherConditions] = None,
+    ) -> tuple[bool, float]:
+        """Zachowuje dotychczasowy kontrakt `(wszyscy_spełniają_rezerwę_pełnej_misji, max_est_kj)`."""
+        all_ok, _, max_est_kj = self._evaluate_unit_energy_budgets(
+            unit=unit,
+            incident=incident,
+            routing_service=routing_service,
+            now_min=now_min,
+            weather=weather,
+        )
         return all_ok, max_est_kj
 
     def evaluate_candidate_unit(
@@ -268,7 +335,7 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
             for r in unit
         )
 
-        can_afford, est_kj = self._verify_unit_energy_budget(
+        can_afford, base_departure_ok, est_kj = self._evaluate_unit_energy_budgets(
             unit=unit,
             incident=incident,
             routing_service=routing_service,
@@ -281,13 +348,21 @@ class DispatchEligibilityEvaluator(AbstractDispatchEligibilityEvaluator):
             and r.energy_tracker.energy_ratio(now_min) < r.energy_tracker.physiology.fatigue_threshold_ratio
             for r in unit
         )
-        if self.config.enforce_energy_threshold and not can_afford and (is_on_trail or is_recovering_exhausted):
-            return EligibilityVerdict(
-                decision=CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY,
-                assigned_role=None,
-                estimated_eta_min=eta,
-                estimated_energy_kj=est_kj,
-            )
+        if self.config.enforce_energy_threshold:
+            if (is_on_trail or is_recovering_exhausted) and not can_afford:
+                return EligibilityVerdict(
+                    decision=CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY,
+                    assigned_role=None,
+                    estimated_eta_min=eta,
+                    estimated_energy_kj=est_kj,
+                )
+            if not is_on_trail and not is_recovering_exhausted and not base_departure_ok:
+                return EligibilityVerdict(
+                    decision=CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY,
+                    assigned_role=None,
+                    estimated_eta_min=eta,
+                    estimated_energy_kj=est_kj,
+                )
 
         if not self.config.enforce_equipment_check or not self.fleet_manages_equipment(fleet):
             return EligibilityVerdict(

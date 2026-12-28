@@ -25,8 +25,8 @@ def test_load_default_simulation_config_structure_and_paths():
     assert cfg.paths.terrain_graph_pkl_path.parent.name == "graphs"
     assert cfg.paths.terrain_graph_graphml_path.parent.name == "graphs"
     assert cfg.arrival_process.process_type == "poisson_nhpp"
-    assert cfg.arrival_process.peak_mean_min == pytest.approx(60.0)
-    assert cfg.arrival_process.off_peak_mean_min == pytest.approx(240.0)
+    assert cfg.arrival_process.peak_mean_min == pytest.approx(120.0)
+    assert cfg.arrival_process.off_peak_mean_min == pytest.approx(480.0)
 
     assert len(cfg.incident_types) == 4
     codes = {t.category_code for t in cfg.incident_types}

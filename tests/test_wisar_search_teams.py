@@ -446,3 +446,74 @@ def test_step_is_homeward_rejects_sideways_step_away_from_base_on_dem_grid():
     assert r._can_continue_search_step((20, 1), group=None, step_index=3, weather=None) is False
     # Krok ku bazie (20, 0) -> (19, 0) ściśle zmniejsza koszt powrotu -> dozwolony!
     assert r._can_continue_search_step((19, 0), group=None, step_index=3, weather=None) is True
+
+
+def test_base_departure_blocks_30pct_zero_step_search_ping_pong_and_completes_3_person_stp():
+    """
+    Regresja Etapu 1 (Zadania 3 i 4a):
+    1. Patrol w bazie z 30.5% energii przed dalekim SEARCH (po dojściu zostaje < 25%) dostaje REJECT_INSUFFICIENT_ENERGY.
+    2. W gopr_standard dla SEARCH (required_rescuers=3), po wysłaniu pierwszej pary z bazy 2-osobowej
+       druga wypoczęta para z innej bazy może dołączyć do poszukiwań (brak blokady effective_needed=1 < min_unit=2).
+    """
+    from src.core.dispatch.eligibility_evaluator import DispatchEligibilityEvaluator
+    from src.core.dispatch.eligibility_interface import CandidateDispatchDecision
+
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+
+    base_1 = RescueBase("Kowaniec", "Kowaniec", 49.5080, 20.0610, node_id="Kowaniec_NowyTarg", professionals=2, has_ambulance_access=True)
+    base_2 = RescueBase("Turbacz", "Turbacz", 49.5428, 20.1116, node_id="Schronisko_Turbacz", professionals=2, has_ambulance_access=False)
+    base_1.reset_runtime_resources(env)
+    base_2.reset_runtime_resources(env)
+
+    k1 = Rescuer(env, "K1", routing_service=routing, base=base_1, energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.305))
+    k2 = Rescuer(env, "K2", routing_service=routing, base=base_1, energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.305))
+    t1 = Rescuer(env, "T1", routing_service=routing, base=base_2)
+    t2 = Rescuer(env, "T2", routing_service=routing, base=base_2)
+
+    inc_far_search = Incident(
+        "W_SAR_FAR",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        priority=Priority.MEDIUM,
+        incident_type="SEARCH",
+        required_rescuers=3,
+        rescue_duration=30.0,
+        lost_person_spec=LostPersonSpec(category=LostPersonCategory.HIKER, report_delay_min=30.0, lpb_seed=17),
+    )
+
+    evaluator = DispatchEligibilityEvaluator()
+    verdict_low = evaluator.evaluate_candidate_unit(
+        unit=[k1, k2],
+        unit_eta_min=60.0,
+        incident=inc_far_search,
+        fleet=[k1, k2, t1, t2],
+        routing_service=routing,
+        now_min=0.0,
+    )
+    assert verdict_low.decision == CandidateDispatchDecision.REJECT_INSUFFICIENT_ENERGY
+
+    # Dopełnianie 3-os. SEARCH po wysłaniu pierwszej pary z bazy 2-os.
+    env2 = simpy.Environment()
+    b_a = RescueBase("BA", "Turbacz", 49.5428, 20.1116, node_id="Schronisko_Turbacz", professionals=2)
+    b_b = RescueBase("BB", "Kowaniec", 49.5080, 20.0610, node_id="Kowaniec_NowyTarg", professionals=2)
+    b_a.reset_runtime_resources(env2)
+    b_b.reset_runtime_resources(env2)
+    a1 = Rescuer(env2, "SA1", routing_service=routing, base=b_a)
+    a2 = Rescuer(env2, "SA2", routing_service=routing, base=b_a)
+    b1 = Rescuer(env2, "SB1", routing_service=routing, base=b_b)
+    b2 = Rescuer(env2, "SB2", routing_service=routing, base=b_b)
+
+    disp = Dispatcher(env2, [a1, a2, b1, b2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_standard())
+    inc_sar = Incident(
+        "W_SAR_COMPLETE",
+        target_node="Hala_Dluga",
+        priority=Priority.MEDIUM,
+        incident_type="SEARCH",
+        required_rescuers=1,  # gopr_standard podnosi do 3
+        rescue_duration=10.0,
+        lost_person_spec=LostPersonSpec(category=LostPersonCategory.HIKER, report_delay_min=30.0, lpb_seed=23),
+    )
+    disp.handle_incident(inc_sar)
+    assert inc_sar.required_rescuers == 3
+    assert set(inc_sar.assigned_rescuers) == {"SA1", "SA2", "SB1", "SB2"}
+    assert inc_sar not in disp.pending_incidents

@@ -14,6 +14,7 @@ Integruje wszystkie 5 faz architektury w czystym podziale odpowiedzialności (SO
   Campbell et al. (2019), Sullivan et al. (2020), Koester (2008, 2014), Koopman (1980).
 """
 
+from dataclasses import replace
 import enum
 from typing import TYPE_CHECKING, Any, Generator, Optional, Union
 
@@ -31,7 +32,11 @@ from src.core.energy.energy_tracker import RescuerEnergyTracker
 from src.core.energy.mission_energy_estimator import MissionEnergyEstimator
 from src.core.equipment.equipment_interface import AbstractEquipmentRequirementPolicy, EquipmentItem
 from src.core.equipment.equipment_policy import GOPREquipmentRequirementPolicy
-from src.core.evacuation.evacuation_interface import AbstractEvacuationPolicy, EvacuationPlan
+from src.core.evacuation.evacuation_interface import (
+    AbstractEvacuationPolicy,
+    EvacuationMode,
+    EvacuationPlan,
+)
 from src.core.evacuation.evacuation_policy import EvacuationPolicy
 from src.core.incident import Incident, Priority
 from src.core.mobility.quad_controller import QuadMobilityController
@@ -51,6 +56,7 @@ if TYPE_CHECKING:
     from src.visualization.recorder import AbstractSimulationRecorder
 
 DEFAULT_VOLUNTEER_MOBILIZATION_MIN: float = 5.0
+MAX_ASSEMBLY_WAIT_WITHOUT_REINFORCEMENT_MIN: float = 60.0
 
 
 class RescuerState(enum.Enum):
@@ -155,6 +161,7 @@ class Rescuer:
         self._forced_mobilization_delay: Optional[float] = None
         self._needs_mobilization: bool = False
         self._active_evacuation_plan: Optional[EvacuationPlan] = None
+        self._waiting_for_team_assembly: bool = False
 
         self.dispatcher: Any = None
         self.verbose: bool = bool(verbose)
@@ -950,7 +957,9 @@ class Rescuer:
                         break
 
                 # Faza ON_SCENE (Tryb A oraz Tryb B po odnalezieniu poszkodowanego)
-                yield from self._execute_on_scene_phase(incident)
+                completed_on_scene = yield from self._execute_on_scene_phase(incident)
+                if not completed_on_scene or self.current_incident is not incident:
+                    continue
 
                 # Faza EVACUATING (nieprzerywalny transport pacjenta do najbliższej działającej stacji PRM)
                 yield from self._execute_evacuation_phase(incident)
@@ -1021,28 +1030,74 @@ class Rescuer:
             if self.dispatcher and self.dispatcher.notify_rescuer_available(self):
                 continue
 
-            # Jeśli w kolejce nadal czekają zgłoszenia, a ratownik regeneruje się poniżej progu zmęczenia (30%),
-            # odczekuje w bazie dokładny czas resyntezy do progu gotowości i ponownie sprawdza kolejkę.
-            if (
-                self.dispatcher is not None
-                and self.dispatcher.pending_incidents
-                and self.energy_tracker is not None
-            ):
-                phys = self.energy_tracker.physiology
-                curr_e = self.energy_tracker.current_energy_kj(float(self.env.now))
-                target_e = phys.fatigue_threshold_ratio * phys.max_glycogen_kj
-                if curr_e < target_e and phys.base_recovery_kj_per_min > 0.0:
-                    wait_min = (target_e - curr_e) / phys.base_recovery_kj_per_min + 0.01
-                    try:
-                        yield self.env.timeout(wait_min)
-                    except simpy.Interrupt:
-                        if self.current_incident is not None:
-                            continue
-                    if self.current_incident is not None:
-                        continue
-                    if self.dispatcher.notify_rescuer_available(self):
-                        continue
+            # Jeśli w kolejce nadal czekają zgłoszenia, ratownik regeneruje się etapowo w bazie:
+            # najpierw do progu zmęczenia (30%), a potem sprawdza kolejkę co 10 min aż do 100% glikogenu.
+            yield from self._wait_for_base_recovery_if_pending()
+            if self.current_incident is not None:
+                continue
             break
+
+    def _wait_for_base_recovery_if_pending(self) -> Generator[Timeout, Any, None]:
+        """
+        Etapowa regeneracja w bazie macierzystej przy niepustej kolejce zgłoszeń:
+        najpierw do progu zmęczenia (30%), następnie sprawdzanie kolejki co 10 min aż do 100% glikogenu.
+        """
+        while (
+            self.dispatcher is not None
+            and self.energy_tracker is not None
+            and self.current_incident is None
+            and self.state == RescuerState.IDLE
+            and self.current_node == self.base_node
+            and self._mid_edge is None
+            and any(not inc.is_resolved for inc in self.dispatcher.pending_incidents)
+        ):
+            phys = self.energy_tracker.physiology
+            if phys.base_recovery_kj_per_min <= 0.0:
+                break
+            curr_e = self.energy_tracker.current_energy_kj(float(self.env.now))
+            if curr_e >= phys.max_glycogen_kj - 1e-6:
+                break
+            fatigue_kj = phys.fatigue_threshold_ratio * phys.max_glycogen_kj
+            if curr_e < fatigue_kj - 1e-6:
+                wait_min = max(0.01, (fatigue_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01)
+            else:
+                time_to_full = (phys.max_glycogen_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01
+                wait_min = max(0.01, min(10.0, time_to_full))
+            try:
+                yield self.env.timeout(wait_min)
+            except simpy.Interrupt:
+                break
+            if self.current_incident is not None:
+                break
+            if self.dispatcher.notify_rescuer_available(self):
+                break
+
+    def _idle_recovery_watcher_lifecycle(self):
+        yield from self._wait_for_base_recovery_if_pending()
+        if self.current_incident is not None:
+            yield from self._mission_lifecycle()
+
+    def ensure_idle_recovery_watcher(self) -> None:
+        """
+        Uruchamia proces oczekiwania na regenerację w bazie dla uśpionego ratownika `IDLE`,
+        gdy w kolejce pojawi się nowe zgłoszenie, a jego poprzedni proces już się zakończył.
+        Nie emituje żadnych dodatkowych zdarzeń `SimulationRecorder` ani logów.
+        """
+        if (
+            self.state != RescuerState.IDLE
+            or self.current_incident is not None
+            or self.current_node != self.base_node
+            or self._mid_edge is not None
+            or (self.process is not None and self.process.is_alive)
+            or self.energy_tracker is None
+        ):
+            return
+        phys = self.energy_tracker.physiology
+        if phys.base_recovery_kj_per_min <= 0.0:
+            return
+        if self.energy_tracker.current_energy_kj(float(self.env.now)) >= phys.max_glycogen_kj - 1e-6:
+            return
+        self.process = self.env.process(self._idle_recovery_watcher_lifecycle())
 
     # ------------------------------------------------------------------
     # Metody fazowe cyklu życia (Fazy 2–5 wg SOLID)
@@ -1123,7 +1178,39 @@ class Rescuer:
                     if ev in incident.arrival_events:
                         incident.arrival_events.remove(ev)
 
-        yield incident.get_team_assembly_condition(self.env)
+        self._waiting_for_team_assembly = True
+        try:
+            if inc_type == "SEARCH" or all(ev.triggered for ev in incident.arrival_events):
+                yield incident.get_team_assembly_condition(self.env)
+            else:
+                while any(not ev.triggered for ev in incident.arrival_events):
+                    assembly = incident.get_team_assembly_condition(self.env)
+                    res = yield simpy.AnyOf(
+                        self.env,
+                        [assembly, self.env.timeout(MAX_ASSEMBLY_WAIT_WITHOUT_REINFORCEMENT_MIN)],
+                    )
+                    if assembly in res:
+                        break
+                    # Po timeout bez wsparcia w drodze: awaryjnie realizuj akcję i ewakuację w obecnym składzie.
+                    if (
+                        len(incident.assigned_rescuers) < incident.required_rescuers
+                        and len(incident._rescuer_arrival_map) >= 1
+                    ):
+                        untriggered = [ev for ev in incident.arrival_events if not ev.triggered]
+                        excess = len(incident.arrival_events) - len(incident._rescuer_arrival_map)
+                        for ev in untriggered[:max(0, excess)]:
+                            if ev in incident.arrival_events:
+                                incident.arrival_events.remove(ev)
+                            if not ev.triggered:
+                                ev.succeed()
+                        if self.dispatcher is not None and incident in self.dispatcher.pending_incidents:
+                            self.dispatcher.pending_incidents.remove(incident)
+                        incident._emergency_understaffed_evac = True
+                        break
+        except simpy.Interrupt:
+            return False
+        finally:
+            self._waiting_for_team_assembly = False
 
         self._log(
             f"[{self.env.now:.1f} min] {self.agent_id}: Rozpoczyna działania ratownicze "
@@ -1585,7 +1672,10 @@ class Rescuer:
                 and incident not in self.dispatcher.pending_incidents
             ):
                 self.dispatcher.pending_incidents.append(incident)
-                self.dispatcher.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
+                if hasattr(self.dispatcher, "_sort_pending_incidents"):
+                    self.dispatcher._sort_pending_incidents()
+                else:
+                    self.dispatcher.pending_incidents.sort(key=lambda inc: int(inc.priority), reverse=True)
         return bool(found_now and context.finder_group_id == group_id)
 
     def _can_continue_search_step(
@@ -1701,12 +1791,16 @@ class Rescuer:
                 if (self.patrol_group is not None and self.patrol_group.size > 0)
                 else 1
             )
-            team_size = max(
-                1,
-                group_size,
-                len(incident._rescuer_arrival_map),
-                len(incident.assigned_rescuers),
-            )
+            is_emergency_understaffed = bool(getattr(incident, "_emergency_understaffed_evac", False))
+            if is_emergency_understaffed and incident._rescuer_arrival_map:
+                team_size = max(1, len(incident._rescuer_arrival_map))
+            else:
+                team_size = max(
+                    1,
+                    group_size,
+                    len(incident._rescuer_arrival_map),
+                    len(incident.assigned_rescuers),
+                )
             base_speed = (
                 self.patrol_group.effective_group_speed_factor(float(self.env.now), True)
                 if (self.patrol_group is not None and self.patrol_group.sync_speed)
@@ -1726,6 +1820,8 @@ class Rescuer:
                 routing_service=self.routing_service,
                 weather=self._get_weather(),
             )
+            if is_emergency_understaffed and plan.mode == EvacuationMode.STRETCHER and team_size < 4:
+                plan = replace(plan, speed_multiplier=min(plan.speed_multiplier, 0.30))
             incident.evacuation_plan = plan
         if not plan.requires_evacuation or plan.destination_node is None:
             return False
