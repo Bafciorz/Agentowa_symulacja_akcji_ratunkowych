@@ -16,8 +16,8 @@
     "start_hour": 8.0,
     "peak_start": 10.0,
     "peak_end": 16.0,
-    "peak_mean_min": 60.0,
-    "off_peak_mean_min": 240.0,
+    "peak_mean_min": 120.0,
+    "off_peak_mean_min": 480.0,
     "constant_interval_min": 30.0
   },
   "incident_types": [
@@ -120,8 +120,8 @@
   "weather_profiles": {
     "default": {
       "rain_mm_h": 0.0,
-      "snow_cm": 5.0,
-      "wind_kmh": 20.0,
+      "snow_cm": 0.0,
+      "wind_kmh": 15.0,
       "visibility_m": 1000.0
     },
     "summer": {
@@ -237,7 +237,7 @@
   "simulation": {
     "default_seed": 42,
     "default_num_incidents": 100,
-    "tail_buffer_min": 240.0,
+    "tail_buffer_min": 720.0,
     "fitness_w_critical": 1.5,
     "unresolved_penalty": 100.0
   }

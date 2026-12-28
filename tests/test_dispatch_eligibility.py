@@ -438,3 +438,131 @@ def test_idle_rescuer_regenerates_beyond_30_percent_and_wakes_up_for_demanding_m
     )
     assert verdict_nzk.is_eligible is True
     assert verdict_nzk.decision == CandidateDispatchDecision.DISPATCH_FULL
+
+
+def test_regenerating_base_reserved_for_high_priority_and_idle_watcher_wakes_up():
+    """
+    Baza 2-osobowa z 35% glikogenu (uśpiona w IDLE bez żywego procesu SimPy):
+    1. Napływa dalekie MAJOR_TRAUMA (HIGH, req=2) -> trafia do pending_incidents i uruchamia watcher regeneracji.
+    2. W t=5 napływa bliskie MINOR_INJURY (LOW, req=2) -> nie może podkraść regenerującej się bazy.
+    3. Po dogenerowaniu baza obsługuje najpierw HIGH, a po powrocie także LOW.
+    """
+    from src.routing import GorceTrailRoutingService
+
+    env = simpy.Environment()
+    routing = GorceTrailRoutingService()
+    base = RescueBase(
+        "Kowaniec_NowyTarg",
+        "Kowaniec",
+        49.5080,
+        20.0610,
+        node_id="Kowaniec_NowyTarg",
+        professionals=2,
+        stretchers=1,
+        aed_units=1,
+        has_ambulance_access=True,
+    )
+    base.reset_runtime_resources(env)
+
+    r1 = Rescuer(
+        env,
+        "R1",
+        routing_service=routing,
+        base=base,
+        energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.35),
+    )
+    r2 = Rescuer(
+        env,
+        "R2",
+        routing_service=routing,
+        base=base,
+        energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.35),
+    )
+    disp = Dispatcher(env, [r1, r2], routing_service=routing, patrol_policy=PatrolPolicy.gopr_pairs())
+
+    inc_high = Incident(
+        "W_HIGH_RESERVE",
+        target_node="Dolina_Kamienicy_Wiatrolomy",
+        priority=Priority.HIGH,
+        incident_type="MAJOR_TRAUMA",
+        required_rescuers=2,
+        rescue_duration=20.0,
+        created_at=0.0,
+    )
+    inc_low = Incident(
+        "W_LOW_WAIT",
+        target_node="Schronisko_Turbacz",
+        priority=Priority.LOW,
+        incident_type="MINOR_INJURY",
+        required_rescuers=2,
+        rescue_duration=10.0,
+        created_at=5.0,
+    )
+
+    disp.handle_incident(inc_high)
+    assert inc_high in disp.pending_incidents
+    assert r1.process is not None and r1.process.is_alive
+    assert r2.process is not None and r2.process.is_alive
+
+    env.run(until=5.0)
+    disp.handle_incident(inc_low)
+    assert inc_low in disp.pending_incidents
+    assert r1.current_incident is None and r2.current_incident is None
+
+    env.run(until=1500.0)
+    assert inc_high.is_resolved is True
+    assert inc_low.is_resolved is True
+    assert inc_high.first_arrival_time is not None
+    assert inc_low.first_arrival_time is not None
+    assert inc_high.first_arrival_time < inc_low.first_arrival_time
+
+
+def test_sleeping_idle_rescuer_interrupted_immediately_on_dispatch():
+    """
+    Ratownik śpiący w `_wait_for_base_recovery_if_pending()` zostaje natychmiast przerwany
+    w tym samym tiku `env.now` przy dysponowaniu (bez czekania do końca 10-minutowego timeoutu).
+    """
+    env = simpy.Environment()
+    routing = MockRoutingService(default_edge_time=2.0)
+    base = RescueBase("B0", "Baza 0", 49.54, 20.11, node_id=0, professionals=1, aed_units=1)
+    base.reset_runtime_resources(env)
+
+    r = Rescuer(
+        env,
+        "R_SLEEP",
+        routing_service=routing,
+        base=base,
+        energy_tracker=RescuerEnergyTracker(initial_energy_kj=8370.0 * 0.50),
+    )
+    disp = Dispatcher(env, [r], routing_service=routing, patrol_policy=PatrolPolicy.solo_legacy())
+
+    # Dodajemy odległy/wymagający wpis w pending_incidents, aby watcher zasnął na timeout 10 min
+    dummy_pending = Incident(
+        "W_DUMMY",
+        target_node=50,
+        priority=Priority.LOW,
+        incident_type="MINOR_INJURY",
+        required_rescuers=1,
+        rescue_duration=10.0,
+    )
+    disp.pending_incidents.append(dummy_pending)
+    r.ensure_idle_recovery_watcher()
+    env.run(until=1.0)
+    assert r.state == RescuerState.IDLE
+    assert r.process is not None and r.process.is_alive
+
+    # Nowy incydent w zasięgu w t=1.0 musi natychmiast obudzić ratownika (dotarcie w t=3.0, nie t=12.0!)
+    inc_now = Incident(
+        "W_NOW",
+        target_node=1,
+        priority=Priority.LOW,
+        incident_type="MINOR_INJURY",
+        required_rescuers=1,
+        rescue_duration=2.0,
+        created_at=1.0,
+    )
+    disp.handle_incident(inc_now)
+    assert r.current_incident is inc_now
+
+    env.run(until=4.0)
+    assert inc_now.first_arrival_time == pytest.approx(3.0, abs=0.01)

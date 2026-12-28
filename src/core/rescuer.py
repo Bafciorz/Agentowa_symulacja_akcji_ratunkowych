@@ -1032,34 +1032,72 @@ class Rescuer:
 
             # Jeśli w kolejce nadal czekają zgłoszenia, ratownik regeneruje się etapowo w bazie:
             # najpierw do progu zmęczenia (30%), a potem sprawdza kolejkę co 10 min aż do 100% glikogenu.
-            while (
-                self.dispatcher is not None
-                and self.energy_tracker is not None
-                and any(not inc.is_resolved for inc in self.dispatcher.pending_incidents)
-            ):
-                phys = self.energy_tracker.physiology
-                if phys.base_recovery_kj_per_min <= 0.0:
-                    break
-                curr_e = self.energy_tracker.current_energy_kj(float(self.env.now))
-                if curr_e >= phys.max_glycogen_kj - 1e-6:
-                    break
-                fatigue_kj = phys.fatigue_threshold_ratio * phys.max_glycogen_kj
-                if curr_e < fatigue_kj - 1e-6:
-                    wait_min = max(0.01, (fatigue_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01)
-                else:
-                    time_to_full = (phys.max_glycogen_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01
-                    wait_min = max(0.01, min(10.0, time_to_full))
-                try:
-                    yield self.env.timeout(wait_min)
-                except simpy.Interrupt:
-                    break
-                if self.current_incident is not None:
-                    break
-                if self.dispatcher.notify_rescuer_available(self):
-                    break
+            yield from self._wait_for_base_recovery_if_pending()
             if self.current_incident is not None:
                 continue
             break
+
+    def _wait_for_base_recovery_if_pending(self) -> Generator[Timeout, Any, None]:
+        """
+        Etapowa regeneracja w bazie macierzystej przy niepustej kolejce zgłoszeń:
+        najpierw do progu zmęczenia (30%), następnie sprawdzanie kolejki co 10 min aż do 100% glikogenu.
+        """
+        while (
+            self.dispatcher is not None
+            and self.energy_tracker is not None
+            and self.current_incident is None
+            and self.state == RescuerState.IDLE
+            and self.current_node == self.base_node
+            and self._mid_edge is None
+            and any(not inc.is_resolved for inc in self.dispatcher.pending_incidents)
+        ):
+            phys = self.energy_tracker.physiology
+            if phys.base_recovery_kj_per_min <= 0.0:
+                break
+            curr_e = self.energy_tracker.current_energy_kj(float(self.env.now))
+            if curr_e >= phys.max_glycogen_kj - 1e-6:
+                break
+            fatigue_kj = phys.fatigue_threshold_ratio * phys.max_glycogen_kj
+            if curr_e < fatigue_kj - 1e-6:
+                wait_min = max(0.01, (fatigue_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01)
+            else:
+                time_to_full = (phys.max_glycogen_kj - curr_e) / phys.base_recovery_kj_per_min + 0.01
+                wait_min = max(0.01, min(10.0, time_to_full))
+            try:
+                yield self.env.timeout(wait_min)
+            except simpy.Interrupt:
+                break
+            if self.current_incident is not None:
+                break
+            if self.dispatcher.notify_rescuer_available(self):
+                break
+
+    def _idle_recovery_watcher_lifecycle(self):
+        yield from self._wait_for_base_recovery_if_pending()
+        if self.current_incident is not None:
+            yield from self._mission_lifecycle()
+
+    def ensure_idle_recovery_watcher(self) -> None:
+        """
+        Uruchamia proces oczekiwania na regenerację w bazie dla uśpionego ratownika `IDLE`,
+        gdy w kolejce pojawi się nowe zgłoszenie, a jego poprzedni proces już się zakończył.
+        Nie emituje żadnych dodatkowych zdarzeń `SimulationRecorder` ani logów.
+        """
+        if (
+            self.state != RescuerState.IDLE
+            or self.current_incident is not None
+            or self.current_node != self.base_node
+            or self._mid_edge is not None
+            or (self.process is not None and self.process.is_alive)
+            or self.energy_tracker is None
+        ):
+            return
+        phys = self.energy_tracker.physiology
+        if phys.base_recovery_kj_per_min <= 0.0:
+            return
+        if self.energy_tracker.current_energy_kj(float(self.env.now)) >= phys.max_glycogen_kj - 1e-6:
+            return
+        self.process = self.env.process(self._idle_recovery_watcher_lifecycle())
 
     # ------------------------------------------------------------------
     # Metody fazowe cyklu życia (Fazy 2–5 wg SOLID)
