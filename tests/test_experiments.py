@@ -272,3 +272,26 @@ def test_monte_carlo_runner_caches_spatial_sampler_and_preserves_determinism(mon
 
     assert build_calls["count"] == 1
 
+
+def test_random_budget_allocation_provider_avoids_dead_solo_bases_under_group_policy():
+    """
+    Regresja Etapu 1 (Zadanie 4b):
+    W domyślnym profilu `gopr_standard` (allow_solo_departure=False, min_patrol_size=2)
+    żadna wylosowana aktywna baza nie może być martwą bazą 1-osobową (`total_staff >= 2`),
+    natomiast naturalne nieparzyste obsady (np. 3 os. pod STP) pozostają dozwolone.
+    """
+    cfg = SimulationConfig.load_default()
+    catalog = cfg.load_base_catalog()
+    provider = RandomBudgetAllocationProvider(catalog=catalog, config=cfg)
+
+    saw_odd_base = False
+    for rep in range(30):
+        rng = np.random.default_rng(500 + rep)
+        bases = provider(rep, rng)
+        assert cfg.validate_staffing_against_budget(bases) == []
+        for b in bases:
+            assert b.total_staff >= 2, f"Martwa baza 1-osobowa w rep={rep}: {b.base_id}"
+            if b.total_staff % 2 == 1:
+                saw_odd_base = True
+    assert saw_odd_base is True
+

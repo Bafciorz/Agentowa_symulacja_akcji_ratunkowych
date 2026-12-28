@@ -291,31 +291,24 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
             weather=weather,
         )
 
-    def estimate_full_mission_kj(
+    def _estimate_outbound_leg_kj(
         self,
         start_node: NodeId,
         target_node: NodeId,
-        home_base_node: NodeId,
         routing_service: AbstractRoutingService,
-        rescue_duration_min: float,
         foot_speed_factor: float,
         outbound_load_kg: float,
-        on_scene_mode: RescuerActivityMode = RescuerActivityMode.ON_SCENE_TRAUMA_CARE,
-        handoff_base_node: Optional[NodeId] = None,
-        evacuation_load_kg: Optional[float] = None,
-        evacuation_speed_factor: Optional[float] = None,
         weather: Optional[WeatherConditions] = None,
         is_quad_mounted: bool = False,
         quad_speed_factor: float = 2.6,
-        parked_quad_node: Optional[NodeId] = None,
-    ) -> float:
+    ) -> Tuple[float, bool, Optional[NodeId]]:
         """
-        Szacuje całkowity koszt energetyczny [kJ] nowej misji wraz z ewentualną jazdą quadem ATV
-        (Burr et al. 2010), pracą `ON_SCENE`, ewakuacją (Campbell et al. 2019) i powrotem do bazy macierzystej.
+        Szacuje koszt energetyczny [kJ] samego dojścia/dojazdu z `start_node` do `target_node`
+        (z uwzględnieniem pełnego ATV oraz Park & Hike).
+
+        Zwraca `(e_outbound_kj, outbound_full_quad, park_and_hike_dismount)`.
         """
         active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
-
-        # 1. Dojście / dojazd do miejsca zdarzenia (z uwzględnieniem pełnego ATV oraz Park & Hike)
         outbound_full_quad = False
         park_and_hike_dismount: Optional[NodeId] = None
         if is_quad_mounted and start_node != target_node:
@@ -367,6 +360,75 @@ class MissionEnergyEstimator(AbstractMissionEnergyEstimator):
                 is_quad_mounted=False,
                 weather=active_weather,
             )
+        return e_outbound, outbound_full_quad, park_and_hike_dismount
+
+    def estimate_outbound_and_scene_kj(
+        self,
+        start_node: NodeId,
+        target_node: NodeId,
+        routing_service: AbstractRoutingService,
+        rescue_duration_min: float,
+        foot_speed_factor: float,
+        outbound_load_kg: float,
+        on_scene_mode: RescuerActivityMode = RescuerActivityMode.ON_SCENE_TRAUMA_CARE,
+        weather: Optional[WeatherConditions] = None,
+        is_quad_mounted: bool = False,
+        quad_speed_factor: float = 2.6,
+    ) -> Tuple[float, float]:
+        """Szacuje osobno koszt energetyczny [kJ] dojścia (`e_outbound_kj`) oraz pracy `ON_SCENE` (`e_scene_kj`)."""
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+        e_outbound, _, _ = self._estimate_outbound_leg_kj(
+            start_node=start_node,
+            target_node=target_node,
+            routing_service=routing_service,
+            foot_speed_factor=foot_speed_factor,
+            outbound_load_kg=outbound_load_kg,
+            weather=active_weather,
+            is_quad_mounted=is_quad_mounted,
+            quad_speed_factor=quad_speed_factor,
+        )
+        e_scene = self.metabolic_model.calculate_stationary_work_energy_kj(
+            duration_min=max(0.0, float(rescue_duration_min)),
+            activity_mode=on_scene_mode,
+            weather=active_weather,
+        )
+        return e_outbound, e_scene
+
+    def estimate_full_mission_kj(
+        self,
+        start_node: NodeId,
+        target_node: NodeId,
+        home_base_node: NodeId,
+        routing_service: AbstractRoutingService,
+        rescue_duration_min: float,
+        foot_speed_factor: float,
+        outbound_load_kg: float,
+        on_scene_mode: RescuerActivityMode = RescuerActivityMode.ON_SCENE_TRAUMA_CARE,
+        handoff_base_node: Optional[NodeId] = None,
+        evacuation_load_kg: Optional[float] = None,
+        evacuation_speed_factor: Optional[float] = None,
+        weather: Optional[WeatherConditions] = None,
+        is_quad_mounted: bool = False,
+        quad_speed_factor: float = 2.6,
+        parked_quad_node: Optional[NodeId] = None,
+    ) -> float:
+        """
+        Szacuje całkowity koszt energetyczny [kJ] nowej misji wraz z ewentualną jazdą quadem ATV
+        (Burr et al. 2010), pracą `ON_SCENE`, ewakuacją (Campbell et al. 2019) i powrotem do bazy macierzystej.
+        """
+        active_weather = weather if weather is not None else getattr(routing_service, "weather", None)
+
+        # 1. Dojście / dojazd do miejsca zdarzenia (z uwzględnieniem pełnego ATV oraz Park & Hike)
+        e_outbound, outbound_full_quad, park_and_hike_dismount = self._estimate_outbound_leg_kj(
+            start_node=start_node,
+            target_node=target_node,
+            routing_service=routing_service,
+            foot_speed_factor=foot_speed_factor,
+            outbound_load_kg=outbound_load_kg,
+            weather=active_weather,
+            is_quad_mounted=is_quad_mounted,
+            quad_speed_factor=quad_speed_factor,
+        )
 
         # 2. Praca ratownicza na miejscu zdarzenia
         e_scene = self.metabolic_model.calculate_stationary_work_energy_kj(

@@ -210,10 +210,17 @@ class RandomBudgetAllocationProvider:
         self.min_active_bases = max(1, int(min_active_bases))
         self.max_attempts = max(10, int(max_attempts))
 
+    def _min_viable_base_staff(self) -> int:
+        policy = self.config.get_patrol_policy()
+        if policy.allow_solo_departure:
+            return 1
+        return max(1, int(policy.min_patrol_size))
+
     def _subset_can_fit_budget(self, subset: Sequence[RescueBase]) -> bool:
         budget = self.config.staffing
+        total_staff = budget.professionals + budget.volunteers
         total_staff_cap = sum(b.max_staff for b in subset)
-        if total_staff_cap < budget.professionals + budget.volunteers:
+        if total_staff_cap < total_staff:
             return False
 
         vol_cap = sum(b.max_staff for b in subset if b.allow_volunteers)
@@ -224,6 +231,16 @@ class RandomBudgetAllocationProvider:
         if quad_cap < budget.quads:
             return False
 
+        min_staff = self._min_viable_base_staff()
+        if min_staff >= 2 and total_staff >= min_staff:
+            if any(b.max_staff < min_staff for b in subset):
+                return False
+            if len(subset) * min_staff > total_staff:
+                return False
+            pro_only_count = sum(1 for b in subset if not b.allow_volunteers)
+            if pro_only_count * min_staff > budget.professionals:
+                return False
+
         return True
 
     def __call__(self, replication_idx: int, rng: np.random.Generator) -> List[RescueBase]:
@@ -232,7 +249,13 @@ class RandomBudgetAllocationProvider:
             raise ValueError("Katalog baz kandydujących jest pusty.")
 
         budget = self.config.staffing
+        total_staff = budget.professionals + budget.volunteers
+        min_staff = self._min_viable_base_staff()
+        enforce_min_staff = min_staff >= 2 and total_staff >= min_staff
+
         max_k = min(budget.max_active_bases, len(all_candidates))
+        if enforce_min_staff:
+            max_k = min(max_k, total_staff // min_staff)
         min_k = min(self.min_active_bases, max_k)
 
         chosen_templates: Optional[List[RescueBase]] = None
@@ -263,16 +286,35 @@ class RandomBudgetAllocationProvider:
             for b in chosen_templates
         ]
 
-        # 1. Ochotnicy (tylko do baz z allow_volunteers=True i wolnym miejscem w max_staff)
-        for _ in range(budget.volunteers):
+        rem_vol = int(budget.volunteers)
+        rem_pro = int(budget.professionals)
+
+        # 0. Przy zakazie wyjść solo gwarantujemy każdej wybranej bazie minimum min_staff (bez martwych baz 1-os.)
+        if enforce_min_staff:
+            for b in bases:
+                if not b.allow_volunteers:
+                    need = min(min_staff - b.total_staff, rem_pro)
+                    b.professionals += need
+                    rem_pro -= need
+            vol_bases = [b for b in bases if b.allow_volunteers]
+            for b in vol_bases:
+                while b.total_staff < min_staff and rem_vol > 0:
+                    b.volunteers += 1
+                    rem_vol -= 1
+                while b.total_staff < min_staff and rem_pro > 0:
+                    b.professionals += 1
+                    rem_pro -= 1
+
+        # 1. Pozostali ochotnicy (tylko do baz z allow_volunteers=True i wolnym miejscem w max_staff)
+        for _ in range(rem_vol):
             eligible = [b for b in bases if b.allow_volunteers and b.total_staff < b.max_staff]
             if not eligible:
                 break
             target = eligible[int(rng.integers(0, len(eligible)))]
             target.volunteers += 1
 
-        # 2. Zawodowi (do dowolnej wybranej bazy z wolnym miejscem w max_staff)
-        for _ in range(budget.professionals):
+        # 2. Pozostali zawodowi (do dowolnej wybranej bazy z wolnym miejscem w max_staff)
+        for _ in range(rem_pro):
             eligible = [b for b in bases if b.total_staff < b.max_staff]
             if not eligible:
                 break
